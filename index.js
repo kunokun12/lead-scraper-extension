@@ -3,6 +3,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const stopBtn = document.getElementById('stopBtn');
     const maxPagesInput = document.getElementById('maxPages');
     const saveCSVBtn = document.getElementById('saveCSVBtn');
+    const clearTableBtn = document.getElementById('clearTableBtn');
     const cidInput = document.getElementById('cidInput');
     const modeRadios = document.querySelectorAll('input[name="runMode"]');
     let columnNames = {};
@@ -230,8 +231,6 @@ document.addEventListener('DOMContentLoaded', () => {
         updateModeState();
         const isRealtime = currentMode === 'realtime';
 
-        cleanupTable({ clearDom: true });
-
         if (isRealtime) {
             try {
                 const response = await fetch(`${REALTIME_SERVER_ROOT}/health`, {
@@ -358,6 +357,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     saveCSVBtn.addEventListener('click', saveCSV);
+    clearTableBtn?.addEventListener('click', () => cleanupTable({ clearDom: true }));
 
     function cleanupTable(options = {}) {
         processedRows.clear();
