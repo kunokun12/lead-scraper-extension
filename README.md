@@ -28,7 +28,7 @@ git clone https://github.com/kunokun12/apollo-scraper.git
 
 ### Settings
 - **Free/Non-working account**: Set maximum pages to 3
-- **Paid/Working account**: You can set up to 5 pages
+- **Paid/Working account**: You can set up to 100 pages
 
 ### Customization
 - You can rename and remove columns in the table
