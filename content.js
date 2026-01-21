@@ -1,5 +1,8 @@
 let nextButtonSelector = '';
 let isScrapingActive = false;
+let isScrapeLoopRunning = false;
+let stopAndExcludeRequested = false;
+let stopAndExcludeInFlight = false;
 let currentPage = 1;
 let maxPages = 1;
 let lastHoveredElement = null;
@@ -546,6 +549,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       isScrapingActive = false;
       cleanupMemory();
       break;
+    case 'stopAndExclude':
+      console.log('Stop + exclude command received');
+      stopAndExcludeRequested = true;
+      isScrapingActive = false;
+      if (!isScrapeLoopRunning) {
+        runStopAndExclude();
+      }
+      break;
   }
   return true;
 });
@@ -771,8 +782,69 @@ async function waitForRowReady(row, maxWaitMs = 5000) {
   return false;
 }
 
+function isButtonDisabled(button) {
+  if (!button) {
+    return true;
+  }
+  if (button.disabled) {
+    return true;
+  }
+  const ariaDisabled = button.getAttribute('aria-disabled');
+  return ariaDisabled === 'true';
+}
+
+async function waitForButtonEnabled(button, timeoutMs = 4000, intervalMs = 200) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (!isButtonDisabled(button)) {
+      return true;
+    }
+    await delay(intervalMs);
+  }
+  return !isButtonDisabled(button);
+}
+
+async function waitForSecondExcludeSaveButton(timeoutMs = 8000, intervalMs = 200) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const buttons = document.querySelectorAll('button.zp-button.zp__B9WT.zp_CUq1h');
+    if (buttons.length > 1) {
+      return buttons[1];
+    }
+    await delay(intervalMs);
+  }
+  return null;
+}
+
+async function runStopAndExclude() {
+  if (stopAndExcludeInFlight) {
+    return;
+  }
+
+  stopAndExcludeInFlight = true;
+  try {
+    const success = await processExcludes();
+    if (!success) {
+      const msg = 'Exclude process failed. Make sure the exclude text area is open, then try again.';
+      console.warn(msg);
+      try {
+        chrome.runtime.sendMessage({ type: 'error', message: msg });
+      } catch (error) {
+        console.warn('Unable to notify popup about exclude failure:', error);
+      }
+    }
+  } finally {
+    stopAndExcludeRequested = false;
+    stopAndExcludeInFlight = false;
+    if (!isScrapingActive) {
+      cleanupMemory();
+    }
+  }
+}
+
 async function startScraping() {
   console.log(`Starting scraping iteration ${scrapeIteration}...`);
+  isScrapeLoopRunning = true;
   startSecurityChallengeObserver();
   
   try {
@@ -883,6 +955,10 @@ async function startScraping() {
       if (currentPage >= maxPages) {
         console.log('Reached last page, processing excludes...');
         const excludeSuccess = await processExcludes();
+
+        if (excludeSuccess && stopAndExcludeRequested) {
+          stopAndExcludeRequested = false;
+        }
         
         if (!excludeSuccess) {
           console.log('Exclude process failed, stopping scraping');
@@ -960,7 +1036,10 @@ async function startScraping() {
     console.error('Error during scraping:', error);
     isScrapingActive = false;
   } finally {
-    if (!isScrapingActive) {
+    isScrapeLoopRunning = false;
+    if (stopAndExcludeRequested) {
+      await runStopAndExclude();
+    } else if (!isScrapingActive) {
       cleanupMemory();
       console.log('Scraping stopped, memory cleaned');
     }
@@ -1002,7 +1081,12 @@ async function processExcludes() {
         : websitesText;
       
       // Set the combined content
-      excludeTextArea.value = newContent;
+      const valueSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+      if (valueSetter) {
+        valueSetter.call(excludeTextArea, newContent);
+      } else {
+        excludeTextArea.value = newContent;
+      }
       
       // Move cursor to end
       excludeTextArea.selectionStart = excludeTextArea.selectionEnd = excludeTextArea.value.length;
@@ -1012,10 +1096,12 @@ async function processExcludes() {
       excludeTextArea.dispatchEvent(new Event('change', { bubbles: true }));
       
       // Find and click save button
-      const selector = '#main-container-column-2 > div > div > div.zp_ajhD0 > div.zp_p234g.people-finder-shell-container > div.zp_pxYrj > div.zp_FWOdG > div > div > div.zp_pDn5b.zp_T8qTB.zp_w3MDk > div.zp-accordion.zp_YkfVU.zp_UeG9f.zp_p8DhX > div.zp-accordion-body.zp_vJehh.zp_kTkJc > div.zp_S0sSP.zp_tIx8j.zp_th45Y.accordion-child-bleed > div.zp_G6R2_.subaccordion-body > div > div:nth-child(3) > div:nth-child(1) > div:nth-child(2) > button';
-      const element = document.querySelector(selector);
+      const element = await waitForSecondExcludeSaveButton(8000, 200);
       
       if (element) {
+        if (isButtonDisabled(element)) {
+          await waitForButtonEnabled(element, 4000, 200);
+        }
         console.log('Found save button, clicking...');
         element.click();
         
@@ -1029,7 +1115,7 @@ async function processExcludes() {
         console.log('Save completed and memory cleaned, proceeding to next iteration');
         return true;
       } else {
-        console.error('Save button not found with provided selector');
+        console.error('Save and Search button not found');
         return false;
       }
     } else {

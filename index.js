@@ -1,6 +1,7 @@
 document.addEventListener('DOMContentLoaded', () => {
     const startBtn = document.getElementById('startBtn');
     const stopBtn = document.getElementById('stopBtn');
+    const stopExcludeBtn = document.getElementById('stopExcludeBtn');
     const maxPagesInput = document.getElementById('maxPages');
     const saveCSVBtn = document.getElementById('saveCSVBtn');
     const clearTableBtn = document.getElementById('clearTableBtn');
@@ -277,6 +278,19 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         } catch (error) {
             console.error('Error sending stop command:', error);
+        } finally {
+            cleanupTable();
+        }
+    });
+
+    stopExcludeBtn?.addEventListener('click', async () => {
+        try {
+            const tab = await getMainWindowTab();
+            if (tab) {
+                await chrome.tabs.sendMessage(tab.id, { action: 'stopAndExclude' });
+            }
+        } catch (error) {
+            console.error('Error sending stop + exclude command:', error);
         } finally {
             cleanupTable();
         }
