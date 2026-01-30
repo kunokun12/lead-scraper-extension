@@ -47,6 +47,7 @@ chrome.storage?.onChanged?.addListener((changes, areaName) => {
 const SOCIAL_DOMAINS = ['facebook.com', 'twitter.com', 'x.com', 'instagram.com', 'youtube.com', 'tiktok.com'];
 const APOLLO_PERSON_REGEX = /^https:\/\/app\.apollo\.io\/#\/people\//i;
 const APOLLO_COMPANY_REGEX = /^https:\/\/app\.apollo\.io\/#\/organizations\//i;
+const APOLLO_ACCOUNT_REGEX = /^https:\/\/app\.apollo\.io\/#\/accounts\//i;
 const LINKEDIN_PROFILE_REGEX = /^https?:\/\/(?:[a-z]+\.)?linkedin\.com\/in\//i;
 const LINKEDIN_COMPANY_REGEX = /^https?:\/\/(?:[a-z]+\.)?linkedin\.com\/(?:company|school|showcase)\//i;
 
@@ -141,7 +142,10 @@ function classifyUrls(urlCandidates) {
       return;
     }
 
-    if (APOLLO_COMPANY_REGEX.test(rawLower) || APOLLO_COMPANY_REGEX.test(normalizedLower)) {
+    if (APOLLO_COMPANY_REGEX.test(rawLower)
+      || APOLLO_COMPANY_REGEX.test(normalizedLower)
+      || APOLLO_ACCOUNT_REGEX.test(rawLower)
+      || APOLLO_ACCOUNT_REGEX.test(normalizedLower)) {
       classification.apolloCompany.push(trimmed);
       return;
     }
@@ -159,6 +163,11 @@ function classifyUrls(urlCandidates) {
     const host = getHostFromUrl(normalized);
     if (isSocialHost(host)) {
       classification.social.push(trimmed);
+      return;
+    }
+
+    if (host === 'app.apollo.io') {
+      classification.apolloCompany.push(trimmed);
       return;
     }
 
