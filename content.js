@@ -24,6 +24,11 @@ let realtimeRetryHandle = null;
 let columnNameOverrides = {};
 let securityChallengeObserver = null;
 let securityChallengeNotified = false;
+const APOLLO_ROW_SELECTOR = '.zp_Uiy0R[role="row"]';
+const APOLLO_CELL_SELECTOR = '.zp_egyXf';
+const APOLLO_PAGE_COMBOBOX_SELECTOR = '[role="combobox"][aria-label="Current page"]';
+const APOLLO_PAGE_VALUE_SELECTOR = `${APOLLO_PAGE_COMBOBOX_SELECTOR} .zp_CsEot`;
+const APOLLO_PAGE_SELECT_SELECTOR = 'select[aria-label="Current page"]';
 
 // Persist user column overrides so realtime payload matches popup display
 chrome.storage?.local?.get(['columnNames'], result => {
@@ -725,7 +730,7 @@ function getRowBasicData(row) {
 
 function generateRowId(row) {
   try {
-    const texts = Array.from(row.getElementsByClassName('zp_egyXf'))
+    const texts = Array.from(row.querySelectorAll(APOLLO_CELL_SELECTOR))
       .map(el => el.textContent.trim())
       .join('|');
     
@@ -741,22 +746,63 @@ function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+function getApolloRows() {
+  return Array.from(document.querySelectorAll(APOLLO_ROW_SELECTOR));
+}
+
+function getRowTextSignature(row) {
+  return Array.from(row.querySelectorAll(APOLLO_CELL_SELECTOR))
+    .map(cell => cell.textContent.trim().replace(/\s+/g, ' '))
+    .join('|');
+}
+
+function getMeaningfulCellCount(row) {
+  return Array.from(row.querySelectorAll(APOLLO_CELL_SELECTOR))
+    .filter(cell => cell.textContent.trim().replace(/\s+/g, ' ').length > 0)
+    .length;
+}
+
+function isRowMeaningfullyLoaded(row) {
+  if (!row) {
+    return false;
+  }
+  const meaningfulCells = getMeaningfulCellCount(row);
+  if (meaningfulCells >= 3) {
+    return true;
+  }
+  return row.querySelectorAll(`${APOLLO_CELL_SELECTOR} a[href]`).length > 0;
+}
+
+function getCurrentPageFromPagination() {
+  const comboValue = document.querySelector(APOLLO_PAGE_VALUE_SELECTOR)?.textContent?.trim();
+  const comboParsed = comboValue ? parseInt(comboValue.replace(/[^0-9]/g, ''), 10) : NaN;
+  if (!Number.isNaN(comboParsed)) {
+    return comboParsed;
+  }
+
+  const selectValue = document.querySelector(APOLLO_PAGE_SELECT_SELECTOR)?.value?.trim();
+  const selectParsed = selectValue ? parseInt(selectValue.replace(/[^0-9]/g, ''), 10) : NaN;
+  if (!Number.isNaN(selectParsed)) {
+    return selectParsed;
+  }
+
+  return null;
+}
+
 // Wait for the whole table to stabilize (texts stop changing)
 async function waitForRowsToStabilize(maxWaitMs = 6000, samples = 2, intervalMs = 150) {
   const start = Date.now();
   let lastSignature = '';
   let stableSamples = 0;
   while (Date.now() - start < maxWaitMs) {
-    const rows = Array.from(document.getElementsByClassName('zp_Uiy0R'));
-    const signature = rows
-      .map(r => Array.from(r.getElementsByClassName('zp_egyXf'))
-        .map(c => c.textContent.trim())
-        .join('|'))
+    const rows = getApolloRows();
+    const meaningfulRows = rows.filter(isRowMeaningfullyLoaded);
+    const signature = meaningfulRows
+      .map(getRowTextSignature)
       .join('||');
-    if (signature && signature === lastSignature) {
+    if (meaningfulRows.length >= 5 && signature && signature === lastSignature) {
       stableSamples += 1;
       if (stableSamples >= samples) {
-        // console.log('[WAIT] Rows stabilized');
         return true;
       }
     } else {
@@ -775,19 +821,55 @@ async function waitForRowReady(row, maxWaitMs = 5000) {
   let last = '';
   let stable = 0;
   while (Date.now() - start < maxWaitMs) {
-    const cols = Array.from(row.getElementsByClassName('zp_egyXf'));
-    const text = cols.map(el => el.textContent.trim()).join('|');
-    const linksPresent = row.querySelectorAll('.zp_egyXf a').length > 0;
-    if (text && text === last) {
+    const text = getRowTextSignature(row);
+    const rowReady = isRowMeaningfullyLoaded(row);
+    const linksPresent = row.querySelectorAll(`${APOLLO_CELL_SELECTOR} a[href]`).length > 0;
+    if (rowReady && text === last) {
       stable += 1;
       if (stable >= 2) return true;
     } else {
       stable = 0;
       last = text;
     }
-    if (linksPresent && stable >= 1) return true;
+    if (rowReady && linksPresent && stable >= 1) return true;
     await delay(200);
   }
+  return isRowMeaningfullyLoaded(row);
+}
+
+async function waitForNextPageRows(previousPage, previousFirstRowSignature, timeoutMs = 15000, intervalMs = 250) {
+  const start = Date.now();
+  let lastStableSignature = '';
+  let stableSamples = 0;
+
+  while (Date.now() - start < timeoutMs) {
+    const currentPageFromDom = getCurrentPageFromPagination();
+    const rows = getApolloRows();
+    const meaningfulRows = rows.filter(isRowMeaningfullyLoaded);
+    const firstRowSignature = rows.length ? getRowTextSignature(rows[0]) : '';
+    const meaningfulSignature = meaningfulRows.map(getRowTextSignature).join('||');
+    const pageChanged = currentPageFromDom !== null && previousPage !== null && currentPageFromDom !== previousPage;
+    const rowsChanged = firstRowSignature && firstRowSignature !== previousFirstRowSignature;
+    const hasEnoughLoadedRows = meaningfulRows.length >= 10;
+
+    if ((pageChanged || rowsChanged) && hasEnoughLoadedRows) {
+      if (meaningfulSignature && meaningfulSignature === lastStableSignature) {
+        stableSamples += 1;
+        if (stableSamples >= 2) {
+          return true;
+        }
+      } else {
+        stableSamples = 0;
+        lastStableSignature = meaningfulSignature;
+      }
+    } else {
+      stableSamples = 0;
+      lastStableSignature = meaningfulSignature;
+    }
+
+    await delay(intervalMs);
+  }
+
   return false;
 }
 
@@ -872,26 +954,16 @@ async function startScraping() {
         handleSecurityChallengeDetected();
         return;
       }
-      // Read current page from DOM using provided XPath and log it
-      const xpath = '//*[@id="main-container-column-2"]/div/div/div/div[3]/div[2]/div[2]/div[2]/div/div[2]/div[1]/div[1]/span';
-      let domPage = null;
-      try {
-        const node = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
-        const text = node ? node.textContent.trim() : '';
-        const parsed = text ? parseInt(text.replace(/[^0-9]/g, ''), 10) : NaN;
-        if (!isNaN(parsed)) {
-          domPage = parsed;
-          currentPage = domPage; // sync with DOM
-        }
-        console.log(`[PAGE] XPath text='${text}', parsed=${isNaN(parsed) ? 'NaN' : parsed}, currentPage=${currentPage}, maxPages=${maxPages}`);
-      } catch (e) {
-        console.log('[PAGE] Failed to read current page from XPath:', e);
+      const domPage = getCurrentPageFromPagination();
+      if (domPage !== null) {
+        currentPage = domPage;
       }
+      console.log(`[PAGE] Pagination page=${domPage === null ? 'unknown' : domPage}, currentPage=${currentPage}, maxPages=${maxPages}`);
 
-      const rows = document.getElementsByClassName('zp_Uiy0R');
-    console.log(`Processing page ${currentPage}, found ${rows.length} rows. Total scraped so far: ${totalRowsScraped}`);
       // Wait for rows to finish rendering to avoid empty columns (lighter, faster)
       const pageStable = await waitForRowsToStabilize(6000, 2, 150);
+      const rows = getApolloRows();
+      console.log(`Processing page ${currentPage}, found ${rows.length} rows. Total scraped so far: ${totalRowsScraped}`);
       
       // Process all rows in current page immediately
       const pageBatch = [];
@@ -992,6 +1064,9 @@ async function startScraping() {
       if (currentPage < maxPages && isScrapingActive) {
         console.log('Moving to next page...');
         console.log('Current next button selector:', 'button[aria-label="Next"]');
+        const previousPage = getCurrentPageFromPagination();
+        const currentRows = getApolloRows();
+        const previousFirstRowSignature = currentRows.length ? getRowTextSignature(currentRows[0]) : '';
         
         // Wait for next button to appear
         let nextButton = null;
@@ -1016,23 +1091,10 @@ async function startScraping() {
           nextButton.click();
           currentPage++;
           
-          // Wait for new page to load by checking for rows with increased timeout
-          await new Promise((resolve) => {
-            const checkForRows = setInterval(() => {
-              const newRows = document.getElementsByClassName('zp_Uiy0R');
-              if (newRows.length > 0) {
-                clearInterval(checkForRows);
-                resolve();
-              }
-            }, 200); // Check every 200ms
-            
-            // Increase timeout to 10 seconds
-            setTimeout(() => {
-              clearInterval(checkForRows);
-              resolve();
-            }, 10000);
-          });
-          // After rows are present, brief stabilization wait
+          const pageLoaded = await waitForNextPageRows(previousPage, previousFirstRowSignature, 15000, 250);
+          if (!pageLoaded) {
+            console.warn('Timed out waiting for a meaningful next page load; continuing with best-effort row scan.');
+          }
           await waitForRowsToStabilize(5000, 2, 150);
         } else {
           console.log('Next button not found after waiting, stopping scraping');
