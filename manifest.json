@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "Web Scraper Extension",
+  "name": "Apollo Scraper TEST - Keywords",
   "version": "1.0",
   "description": "Scrapes data from specified website",
   "permissions": [
@@ -26,4 +26,4 @@
       "css": ["styles.css"]
     }
   ]
-} 
+}

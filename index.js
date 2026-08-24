@@ -19,10 +19,13 @@ document.addEventListener('DOMContentLoaded', () => {
     let exportRows = [];
     let totalReceivedRows = 0;
     let scrapeTabId = null;
+    let zoomedScrapeTabId = null;
+    let originalScrapeZoom = null;
     const MAX_RENDERED_ROWS = 300;
     const DEFAULT_THEME = 'dark';
     const DEFAULT_MAX_PAGES = 100;
     const DEFAULT_MODE = 'realtime';
+    const SCRAPE_ZOOM_LEVEL = 0.25;
     const APOLLO_TAB_PATTERN = /^https:\/\/app\.apollo\.io\//i;
 
     try {
@@ -66,9 +69,38 @@ document.addEventListener('DOMContentLoaded', () => {
         return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}`;
     }
 
-    function buildFileName(cidValue) {
+    function buildFileName(cidValue, filterCodes = []) {
         const safeCid = sanitizeCid(cidValue) || 'scrape';
-        return `${safeCid}_${formatDateForFilename()}.csv`;
+        const normalizedCodes = Array.isArray(filterCodes)
+            ? filterCodes
+                .map(code => String(code || '').trim().toUpperCase())
+                .filter(Boolean)
+            : [];
+        const filterSuffix = normalizedCodes.length ? `__REQ-${normalizedCodes.join('-')}` : '';
+        return `${safeCid}_${formatDateForFilename()}${filterSuffix}.csv`;
+    }
+
+    async function getApolloFilterCodesForFilename() {
+        try {
+            const tab = await resolveScrapeTab();
+            if (!tab?.id) {
+                return [];
+            }
+
+            await injectContentScript(tab.id);
+            const response = await chrome.tabs.sendMessage(tab.id, {
+                action: 'getActiveFilterCodes'
+            });
+
+            if (!response?.ok || !Array.isArray(response.codes)) {
+                return [];
+            }
+
+            return response.codes;
+        } catch (error) {
+            console.warn('Unable to detect Apollo filter codes for filename:', error);
+            return [];
+        }
     }
 
     function refreshDisplayHeaders() {
@@ -240,6 +272,10 @@ document.addEventListener('DOMContentLoaded', () => {
             .join(',');
     }
 
+    function delay(ms) {
+        return new Promise(resolve => setTimeout(resolve, ms));
+    }
+
     function updateTable(data) {
         const headerRow = document.getElementById('headerRow');
         const resultsBody = document.getElementById('resultsBody');
@@ -254,7 +290,23 @@ document.addEventListener('DOMContentLoaded', () => {
             refreshDisplayHeaders();
             currentDataKeys.forEach(key => headerRow.appendChild(createHeaderCell(key)));
         } else if (incomingKeys.join('|') !== currentDataKeys.join('|')) {
-            console.warn('Incoming row structure differs from header; table rendering may be inconsistent.');
+            const newKeys = incomingKeys.filter(key => !currentDataKeys.includes(key));
+            if (newKeys.length) {
+                newKeys.forEach(key => {
+                    currentDataKeys.push(key);
+                    headerRow.appendChild(createHeaderCell(key));
+                    exportRows.forEach(rowValues => rowValues.push(''));
+                });
+                refreshDisplayHeaders();
+
+                Array.from(resultsBody.children).forEach(row => {
+                    newKeys.forEach(() => {
+                        const td = document.createElement('td');
+                        td.textContent = '';
+                        row.appendChild(td);
+                    });
+                });
+            }
         }
 
         const keysForRow = currentDataKeys.length ? currentDataKeys : incomingKeys;
@@ -359,6 +411,50 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    async function applyScrapeZoom(tabId) {
+        if (!Number.isInteger(tabId)) {
+            return;
+        }
+
+        if (zoomedScrapeTabId === tabId) {
+            return;
+        }
+
+        if (zoomedScrapeTabId !== null) {
+            await restoreScrapeZoom();
+        }
+
+        try {
+            originalScrapeZoom = await chrome.tabs.getZoom(tabId);
+            zoomedScrapeTabId = tabId;
+            await chrome.tabs.setZoom(tabId, SCRAPE_ZOOM_LEVEL);
+            await delay(350);
+            console.log(`Set Apollo tab zoom to ${Math.round(SCRAPE_ZOOM_LEVEL * 100)}% for scraping. Original zoom was ${Math.round(originalScrapeZoom * 100)}%.`);
+        } catch (error) {
+            zoomedScrapeTabId = null;
+            originalScrapeZoom = null;
+            console.warn('Unable to set Apollo tab zoom for scraping:', error);
+        }
+    }
+
+    async function restoreScrapeZoom() {
+        if (zoomedScrapeTabId === null || originalScrapeZoom === null) {
+            return;
+        }
+
+        const tabId = zoomedScrapeTabId;
+        const zoom = originalScrapeZoom;
+        zoomedScrapeTabId = null;
+        originalScrapeZoom = null;
+
+        try {
+            await chrome.tabs.setZoom(tabId, zoom);
+            console.log(`Restored Apollo tab zoom to ${Math.round(zoom * 100)}%.`);
+        } catch (error) {
+            console.warn('Unable to restore Apollo tab zoom:', error);
+        }
+    }
+
     const REALTIME_SERVER_ROOT = 'http://127.0.0.1:5055';
 
     startBtn.addEventListener('click', async () => {
@@ -398,14 +494,31 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             setTargetTab(tab);
+            await applyScrapeZoom(tab.id);
             await injectContentScript(tab.id);
-            await chrome.tabs.sendMessage(tab.id, {
+            const locationFilterResponse = await chrome.tabs.sendMessage(tab.id, {
+                action: 'checkLocationFilter'
+            });
+
+            if (locationFilterResponse?.ok && locationFilterResponse.hasLocationFilter === false) {
+                const proceedWithoutLocation = confirm('No Apollo location filter was detected. Are you sure you want to scrape without a location filter?');
+                if (!proceedWithoutLocation) {
+                    await restoreScrapeZoom();
+                    return;
+                }
+            }
+
+            const startResponse = await chrome.tabs.sendMessage(tab.id, {
                 action: 'startScraping',
                 maxPages: maxPagesInput.value,
                 mode: currentMode,
                 cid: currentCid
             });
+            if (startResponse?.ok === false) {
+                await restoreScrapeZoom();
+            }
         } catch (error) {
+            await restoreScrapeZoom();
             console.error('Error:', error);
             alert('Error: Open Apollo in a normal browser tab and keep that tab available while scraping.');
         }
@@ -446,7 +559,9 @@ document.addEventListener('DOMContentLoaded', () => {
         } else if (message.type === 'error') {
             alert(message.message);
         } else if (message.type === 'scrapeStopped') {
-            // no-op; UI cleanup handled elsewhere
+            restoreScrapeZoom().catch(error => {
+                console.warn('Unable to restore zoom after scrape stopped:', error);
+            });
         }
     });
 
@@ -499,7 +614,8 @@ document.addEventListener('DOMContentLoaded', () => {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = buildFileName(currentCid);
+        const filterCodes = await getApolloFilterCodesForFilename();
+        a.download = buildFileName(currentCid, filterCodes);
         a.style.display = 'none';
         document.body.appendChild(a);
         a.click();
@@ -527,4 +643,9 @@ document.addEventListener('DOMContentLoaded', () => {
         setTargetTab(null);
     });
 
+    window.addEventListener('beforeunload', () => {
+        restoreScrapeZoom().catch(error => {
+            console.warn('Unable to restore zoom before closing popup:', error);
+        });
+    });
 });

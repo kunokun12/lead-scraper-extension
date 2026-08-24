@@ -31,6 +31,10 @@ const APOLLO_CELL_SELECTOR = '.zp_egyXf';
 const APOLLO_PAGE_COMBOBOX_SELECTOR = '[role="combobox"][aria-label="Current page"]';
 const APOLLO_PAGE_VALUE_SELECTOR = `${APOLLO_PAGE_COMBOBOX_SELECTOR} .zp_CsEot`;
 const APOLLO_PAGE_SELECT_SELECTOR = 'select[aria-label="Current page"]';
+const APOLLO_COMPANY_COLUMN_ID = 'contact.account';
+const APOLLO_COMPANY_KEYWORDS_COLUMN_ID = 'account.keywords';
+const companyKeywordsByCompany = new Map();
+const apolloColumnIndexCache = new Map();
 
 // Persist user column overrides so realtime payload matches popup display
 chrome.storage?.local?.get(['columnNames'], result => {
@@ -361,6 +365,29 @@ function isElementVisible(element) {
   return rect.width > 0 && rect.height > 0;
 }
 
+function findExcludeTextArea() {
+  const textareas = Array.from(document.querySelectorAll('textarea'));
+
+  const matchesExcludeField = textarea => {
+    const label = textarea.getAttribute('label') || textarea.getAttribute('aria-label') || '';
+    if (/exclude\s+list\s+of\s+companies/i.test(label)) {
+      return true;
+    }
+
+    const textareaId = textarea.getAttribute('id');
+    if (!textareaId) {
+      return false;
+    }
+
+    const associatedLabel = document.querySelector(`label[for="${CSS.escape(textareaId)}"]`);
+    return /exclude\s+list\s+of\s+companies/i.test(associatedLabel?.textContent || '');
+  };
+
+  return textareas.find(textarea => isElementVisible(textarea) && matchesExcludeField(textarea))
+    || textareas.find(matchesExcludeField)
+    || null;
+}
+
 function isSecurityChallengeActive() {
   // Cloudflare security challenges render elements whose ids begin with "securityChallenge".
   const candidates = Array.from(document.querySelectorAll('[id]')).filter(el => {
@@ -519,14 +546,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case 'ping':
       sendResponse({ ok: true });
       return false;
+    case 'checkLocationFilter':
+      sendResponse({
+        ok: true,
+        hasLocationFilter: hasActiveLocationFilter()
+      });
+      return false;
+    case 'getActiveFilterCodes':
+      sendResponse({
+        ok: true,
+        codes: getActiveApolloFilterCodes()
+      });
+      return false;
     case 'selectNextButton':
       enableElementSelection('next');
       sendResponse({ ok: true });
       return false;
     case 'startScraping':
-      // Check for exclude text area using class name
-      const excludeTextAreas = document.getElementsByClassName('zp-text-area zp_ABCL_ zp_Hdkch');
-      const excludeTextArea = excludeTextAreas[1]; // Get the second instance
+      // Apollo's generated classes change; identify the field by its semantic label.
+      const excludeTextArea = findExcludeTextArea();
       
       if (!excludeTextArea) {
         chrome.runtime.sendMessage({
@@ -566,6 +604,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       currentCid = typeof message.cid === 'string' ? message.cid.trim() : '';
       scrapedRowIds.clear();
       collectedWebsites.clear();
+      companyKeywordsByCompany.clear();
+      apolloColumnIndexCache.clear();
       realtimeErrorNotified = false;
       totalRowsScraped = 0; // Reset total row count for new session
 
@@ -586,7 +626,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case 'stopScraping':
       console.log('Stop command received');
       isScrapingActive = false;
-      cleanupMemory();
+      if (!isScrapeLoopRunning) {
+        cleanupMemory();
+      }
       sendResponse({ ok: true, stopped: true });
       return false;
     case 'stopAndExclude':
@@ -601,6 +643,118 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   return false;
 });
+
+function hasActiveLocationFilter() {
+  const finderFilters = document.getElementById('finder-filters');
+  if (!finderFilters) {
+    return false;
+  }
+
+  const directAccordions = Array.from(
+    finderFilters.querySelectorAll(':scope > .zp-accordion, :scope > div > .zp-accordion')
+  );
+  const locationAccordion = directAccordions[8] || directAccordions.find(accordion => {
+    const header = accordion.querySelector('.zp-accordion-header');
+    if (!header) {
+      return false;
+    }
+
+    const text = (header.textContent || '').replace(/\s+/g, ' ').trim();
+    return header.querySelector('.apollo-icon-location') || text.includes('Location');
+  });
+
+  if (!locationAccordion) {
+    return false;
+  }
+
+  const header = locationAccordion.querySelector('.zp-accordion-header');
+  if (!header) {
+    return false;
+  }
+
+  const hasFilterCount = Boolean(
+    header.querySelector('button [data-elem="button-label"], button .zp_jHZ7B')
+  );
+  const hasSelectedValues = Array.from(
+    locationAccordion.querySelectorAll('.zp-accordion-header-extra .zp_Qtrj1')
+  ).some(node => {
+    const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
+    return text && text !== 'Person Locations:';
+  });
+
+  return hasFilterCount || hasSelectedValues;
+}
+
+function getFinderFiltersRoot() {
+  return document.getElementById('finder-filters');
+}
+
+function normalizeFilterText(text) {
+  return (text || '').replace(/\s+/g, ' ').trim();
+}
+
+function headerMatchesFilter(text, matchers) {
+  return matchers.some(matcher => {
+    if (typeof matcher === 'string') {
+      return text.includes(matcher);
+    }
+    return matcher.test(text);
+  });
+}
+
+function accordionHasActiveSelection(accordion) {
+  if (!accordion) {
+    return false;
+  }
+
+  const header = accordion.querySelector('.zp-accordion-header');
+  if (!header) {
+    return false;
+  }
+
+  const headerText = normalizeFilterText(header.textContent);
+  const hasFilterCount = Boolean(
+    header.querySelector('button [data-elem="button-label"], button .zp_jHZ7B')
+  );
+  const hasSelectedValues = Array.from(
+    accordion.querySelectorAll('.zp-accordion-header-extra .zp_Qtrj1')
+  ).some(node => {
+    const text = normalizeFilterText(node.textContent);
+    return text && text !== `${headerText}:`;
+  });
+
+  return hasFilterCount || hasSelectedValues;
+}
+
+function findAccordionByHeaderMatchers(matchers) {
+  const finderFilters = getFinderFiltersRoot();
+  if (!finderFilters) {
+    return null;
+  }
+
+  const accordions = Array.from(finderFilters.querySelectorAll('.zp-accordion'));
+  return accordions.find(accordion => {
+    const header = accordion.querySelector('.zp-accordion-header');
+    if (!header) {
+      return false;
+    }
+
+    const headerText = normalizeFilterText(header.textContent);
+    return headerMatchesFilter(headerText, matchers);
+  }) || null;
+}
+
+function getActiveApolloFilterCodes() {
+  const filterChecks = [
+    { code: 'EMP', matchers: ['Employee Size'] },
+    { code: 'REV', matchers: ['Revenue'] },
+    { code: 'IND', matchers: ['SIC', 'NAICS', 'Industry'] }
+  ];
+
+  return filterChecks
+    .filter(({ matchers }) => accordionHasActiveSelection(findAccordionByHeaderMatchers(matchers)))
+    .map(({ code }) => code);
+}
 
 function enableElementSelection(mode) {
   console.log('Enabling element selection for mode:', mode);
@@ -757,8 +911,200 @@ function getRowBasicData(row) {
     
     basicData[`Column_${index + 1}_Text`] = cleanText;
   });
+
+  const companyName = getApolloColumnText(row, APOLLO_COMPANY_COLUMN_ID, 'Company');
+  if (companyName) {
+    basicData.Company = companyName;
+  } else if (!Object.prototype.hasOwnProperty.call(basicData, 'Company')) {
+    basicData.Company = '';
+  }
+
+  const keywordCell = getApolloCellByColumnId(row, APOLLO_COMPANY_KEYWORDS_COLUMN_ID, 'Company · Keywords');
+  const visibleKeywords = extractVisibleCompanyKeywords(keywordCell);
+  basicData['Company Keywords'] = visibleKeywords.join(', ');
   
   return basicData;
+}
+
+function normalizeApolloText(text) {
+  return (text || '')
+    .replace(/\u00A0/g, ' ')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getApolloColumnIndex(dataId, labelText = '') {
+  if (apolloColumnIndexCache.has(dataId)) {
+    return apolloColumnIndexCache.get(dataId);
+  }
+
+  const headers = Array.from(document.querySelectorAll('[role="columnheader"]'));
+  const matchingHeader = headers.find(header => header.getAttribute('data-id') === dataId)
+    || headers.find(header => {
+      const headerText = normalizeApolloText(header.textContent).toLowerCase();
+      return labelText && headerText === labelText.toLowerCase();
+    });
+  const columnIndex = matchingHeader?.getAttribute('aria-colindex') || '';
+  if (columnIndex) {
+    apolloColumnIndexCache.set(dataId, columnIndex);
+  }
+  return columnIndex;
+}
+
+function getApolloCellByColumnId(row, dataId, labelText = '') {
+  if (!row) {
+    return null;
+  }
+
+  const columnIndex = getApolloColumnIndex(dataId, labelText);
+  if (columnIndex) {
+    const gridCell = row.querySelector(`[role="gridcell"][aria-colindex="${columnIndex}"]`);
+    const cell = gridCell?.closest(APOLLO_CELL_SELECTOR);
+    if (cell) {
+      return cell;
+    }
+  }
+
+  return null;
+}
+
+function getApolloColumnText(row, dataId, labelText = '') {
+  const cell = getApolloCellByColumnId(row, dataId, labelText);
+  return normalizeApolloText(cell?.textContent || '');
+}
+
+function uniqueValues(values) {
+  const seen = new Set();
+  const unique = [];
+  values.forEach(value => {
+    const normalized = normalizeApolloText(value);
+    const key = normalized.toLowerCase();
+    if (!normalized || seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    unique.push(normalized);
+  });
+  return unique;
+}
+
+function extractVisibleCompanyKeywords(keywordCell) {
+  if (!keywordCell) {
+    return [];
+  }
+
+  const badgeTexts = Array.from(keywordCell.querySelectorAll('.zp_z4aAi'))
+    .map(span => normalizeApolloText(span.textContent))
+    .filter(text => text && text !== '-' && !/^\+\d+$/.test(text));
+
+  return uniqueValues(badgeTexts);
+}
+
+function getHiddenCompanyKeywordCount(keywordCell) {
+  if (!keywordCell) {
+    return 0;
+  }
+
+  const countText = Array.from(keywordCell.querySelectorAll('.zp_z4aAi'))
+    .map(span => normalizeApolloText(span.textContent))
+    .find(text => /^\+\d+$/.test(text));
+  return countText ? parseInt(countText.slice(1), 10) || 0 : 0;
+}
+
+function getCompanyKeywordClickTarget(keywordCell) {
+  if (!keywordCell) {
+    return null;
+  }
+
+  return keywordCell.querySelector('button.zp_QK3WG')
+    || keywordCell.querySelector('button.zp_FDc6z')
+    || keywordCell.querySelector('button')
+    || keywordCell;
+}
+
+function getCompanyKeywordPopoverValues() {
+  const selectors = [
+    'select[name="contactLists"][multiple] option',
+    '.zp_cOwNM select[multiple] option',
+    '[data-testid="standalone-popover-v2-backdrop"] + div select[multiple] option'
+  ];
+  const options = selectors.flatMap(selector => Array.from(document.querySelectorAll(selector)));
+  return uniqueValues(options.map(option => option.value || option.textContent));
+}
+
+function closeCompanyKeywordPopover() {
+  const backdrop = document.querySelector('[data-testid="standalone-popover-v2-backdrop"]');
+  if (backdrop instanceof HTMLElement) {
+    backdrop.click();
+  }
+}
+
+async function waitForCompanyKeywordPopoverValues(timeoutMs = 2500, intervalMs = 80) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const values = getCompanyKeywordPopoverValues();
+    if (values.length) {
+      return values;
+    }
+    await delay(intervalMs);
+  }
+  return [];
+}
+
+async function waitForCompanyKeywordPopoverClosed(timeoutMs = 600, intervalMs = 50) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (!getCompanyKeywordPopoverValues().length) {
+      return true;
+    }
+    await delay(intervalMs);
+  }
+  return !getCompanyKeywordPopoverValues().length;
+}
+
+async function enrichCompanyKeywords(row, rowData) {
+  const keywordCell = getApolloCellByColumnId(row, APOLLO_COMPANY_KEYWORDS_COLUMN_ID, 'Company · Keywords');
+  const companyName = rowData.Company || getApolloColumnText(row, APOLLO_COMPANY_COLUMN_ID, 'Company');
+  const companyKey = (rowData.Apollo_Company_URL || companyName || '').toLowerCase();
+  const visibleKeywords = extractVisibleCompanyKeywords(keywordCell);
+  const hiddenCount = getHiddenCompanyKeywordCount(keywordCell);
+
+  if (companyKey && companyKeywordsByCompany.has(companyKey)) {
+    rowData['Company Keywords'] = companyKeywordsByCompany.get(companyKey);
+    return;
+  }
+
+  if (!hiddenCount) {
+    const keywords = visibleKeywords.join(', ');
+    rowData['Company Keywords'] = keywords;
+    if (companyKey) {
+      companyKeywordsByCompany.set(companyKey, keywords);
+    }
+    return;
+  }
+
+  closeCompanyKeywordPopover();
+  await waitForCompanyKeywordPopoverClosed();
+  const clickTarget = getCompanyKeywordClickTarget(keywordCell);
+  if (clickTarget instanceof HTMLElement) {
+    clickTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    clickTarget.click();
+    const popoverKeywords = await waitForCompanyKeywordPopoverValues();
+    closeCompanyKeywordPopover();
+
+    if (popoverKeywords.length) {
+      const keywords = popoverKeywords.join(', ');
+      rowData['Company Keywords'] = keywords;
+      if (companyKey) {
+        companyKeywordsByCompany.set(companyKey, keywords);
+      }
+      return;
+    }
+  }
+
+  const fallbackKeywords = visibleKeywords.join(', ');
+  rowData['Company Keywords'] = fallbackKeywords;
 }
 
 function generateRowId(row) {
@@ -777,6 +1123,19 @@ function generateRowId(row) {
 // Utility wait
 function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function getNowMs() {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+function formatElapsedTime(ms) {
+  if (ms >= 1000) {
+    return `${(ms / 1000).toFixed(2)}s`;
+  }
+  return `${Math.round(ms)}ms`;
 }
 
 function getApolloRows() {
@@ -931,7 +1290,10 @@ async function waitForButtonEnabled(button, timeoutMs = 4000, intervalMs = 200) 
 async function waitForSecondExcludeSaveButton(timeoutMs = 8000, intervalMs = 200) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    const buttons = document.querySelectorAll('button.zp-button.zp__B9WT.zp_CUq1h');
+    const buttons = Array.from(document.querySelectorAll('button')).filter(button => {
+      const text = (button.textContent || '').replace(/\s+/g, ' ').trim();
+      return text === 'Save and Search' && isElementVisible(button);
+    });
     if (buttons.length > 1) {
       return buttons[1];
     }
@@ -992,10 +1354,12 @@ async function startScraping() {
         currentPage = domPage;
       }
       console.log(`[PAGE] Pagination page=${domPage === null ? 'unknown' : domPage}, currentPage=${currentPage}, maxPages=${maxPages}`);
+      const pageTimingPage = currentPage;
+      const pageTimingStart = getNowMs();
 
       // Wait for rows to finish rendering to avoid empty columns (lighter, faster)
       const pageStable = await waitForRowsToStabilize(6000, 2, 150);
-      const rows = getApolloRows();
+      const rows = getApolloRows().filter(isRowMeaningfullyLoaded);
       console.log(`Processing page ${currentPage}, found ${rows.length} rows. Total scraped so far: ${totalRowsScraped}`);
       
       // Process all rows in current page immediately
@@ -1030,6 +1394,7 @@ async function startScraping() {
         }
         
         const basicData = getRowBasicData(row);
+        await enrichCompanyKeywords(row, basicData);
         const rowId = generateRowId(row);
         
         // Check if this row is already in the cache
@@ -1065,6 +1430,8 @@ async function startScraping() {
       if (scrapeMode === 'realtime' && realtimeBatch.length) {
         dispatchRealtimeBatch(currentCid, realtimeBatch);
       }
+
+      console.log(`[TIMING] Page ${pageTimingPage} processed in ${formatElapsedTime(getNowMs() - pageTimingStart)} (${rows.length} rows scanned, ${pageBatch.length} new rows, stable=${pageStable ? 'yes' : 'no'}, mode=${scrapeMode})`);
       
       // Check if we've reached the last page (based on DOM page monitoring)
       if (currentPage >= maxPages) {
@@ -1160,9 +1527,8 @@ async function processExcludes() {
     
     console.log(`Processing ${uniqueWebsites.length} unique websites for exclusion`);
     
-    // Find exclude text area using class name
-    const excludeTextAreas = document.getElementsByClassName('zp-text-area zp_ABCL_ zp_Hdkch');
-    const excludeTextArea = excludeTextAreas[1]; // Get the second instance
+    // Apollo's generated classes change; identify the field by its semantic label.
+    const excludeTextArea = findExcludeTextArea();
     
     if (excludeTextArea) {
       console.log('Found exclude text area, appending websites...');
@@ -1237,6 +1603,8 @@ function cleanupMemory(options = {}) {
   // Clear the data cache
   scrapedRowIds.clear();
   collectedWebsites.clear();
+  companyKeywordsByCompany.clear();
+  apolloColumnIndexCache.clear();
   realtimeQueue.length = 0;
   realtimeFlushInFlight = false;
   if (realtimeRetryHandle) {
