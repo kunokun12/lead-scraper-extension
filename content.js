@@ -26,8 +26,10 @@ let realtimeRetryHandle = null;
 let columnNameOverrides = {};
 let securityChallengeObserver = null;
 let securityChallengeNotified = false;
-const APOLLO_ROW_SELECTOR = '.zp_Uiy0R[role="row"]';
-const APOLLO_CELL_SELECTOR = '.zp_egyXf';
+// Apollo's zp_* classes are generated and change between deployments. Use the
+// stable accessibility attributes exposed by the table instead.
+const APOLLO_ROW_SELECTOR = '[role="row"][aria-rowindex]';
+const APOLLO_CELL_SELECTOR = '[role="gridcell"]';
 const APOLLO_PAGE_COMBOBOX_SELECTOR = '[role="combobox"][aria-label="Current page"]';
 const APOLLO_PAGE_VALUE_SELECTOR = `${APOLLO_PAGE_COMBOBOX_SELECTOR} .zp_CsEot`;
 const APOLLO_PAGE_SELECT_SELECTOR = 'select[aria-label="Current page"]';
@@ -837,7 +839,7 @@ function clickHandler(e, mode) {
 
 function getRowBasicData(row) {
   const basicData = {};
-  const ktrQpElements = row.getElementsByClassName('zp_egyXf');
+  const ktrQpElements = row.querySelectorAll(APOLLO_CELL_SELECTOR);
   
   Array.from(ktrQpElements).forEach((element, index) => {
     const cleanText = element.textContent
@@ -960,13 +962,16 @@ function getApolloCellByColumnId(row, dataId, labelText = '') {
   const columnIndex = getApolloColumnIndex(dataId, labelText);
   if (columnIndex) {
     const gridCell = row.querySelector(`[role="gridcell"][aria-colindex="${columnIndex}"]`);
-    const cell = gridCell?.closest(APOLLO_CELL_SELECTOR);
-    if (cell) {
-      return cell;
+    if (gridCell) {
+      return gridCell;
     }
   }
 
-  return null;
+  // Keep a direct data-id fallback for pages where Apollo renders the cell
+  // before its column header (or changes the column ordering dynamically).
+  return row.querySelector(`[role="cell"][data-id="${dataId}"] [role="gridcell"]`)
+    || row.querySelector(`[data-id="${dataId}"][role="gridcell"]`)
+    || null;
 }
 
 function getApolloColumnText(row, dataId, labelText = '') {
@@ -994,7 +999,13 @@ function extractVisibleCompanyKeywords(keywordCell) {
     return [];
   }
 
-  const badgeTexts = Array.from(keywordCell.querySelectorAll('.zp_z4aAi'))
+  // Apollo changes generated zp_* class names between deployments. The old
+  // table used .zp_z4aAi, while the current table renders keyword labels as
+  // text-caption-medium spans (for example .zp_AnNVi).
+  const badgeElements = keywordCell.querySelectorAll(
+    '.zp_z4aAi, span.text-caption-medium, [data-has-tooltip="true"] span'
+  );
+  const badgeTexts = Array.from(badgeElements)
     .map(span => normalizeApolloText(span.textContent))
     .filter(text => text && text !== '-' && !/^\+\d+$/.test(text));
 
@@ -1006,7 +1017,9 @@ function getHiddenCompanyKeywordCount(keywordCell) {
     return 0;
   }
 
-  const countText = Array.from(keywordCell.querySelectorAll('.zp_z4aAi'))
+  const countText = Array.from(keywordCell.querySelectorAll(
+    '.zp_z4aAi, span.text-caption-medium, [data-has-tooltip="true"] span'
+  ))
     .map(span => normalizeApolloText(span.textContent))
     .find(text => /^\+\d+$/.test(text));
   return countText ? parseInt(countText.slice(1), 10) || 0 : 0;
@@ -1017,7 +1030,8 @@ function getCompanyKeywordClickTarget(keywordCell) {
     return null;
   }
 
-  return keywordCell.querySelector('button.zp_QK3WG')
+  return keywordCell.querySelector('button[aria-expanded]')
+    || keywordCell.querySelector('button.zp_QK3WG')
     || keywordCell.querySelector('button.zp_FDc6z')
     || keywordCell.querySelector('button')
     || keywordCell;
@@ -1361,6 +1375,12 @@ async function startScraping() {
       const pageStable = await waitForRowsToStabilize(6000, 2, 150);
       const rows = getApolloRows().filter(isRowMeaningfullyLoaded);
       console.log(`Processing page ${currentPage}, found ${rows.length} rows. Total scraped so far: ${totalRowsScraped}`);
+
+      if (!rows.length) {
+        console.warn('No Apollo rows detected; stopping instead of paginating an invalid or unloaded table.');
+        isScrapingActive = false;
+        break;
+      }
       
       // Process all rows in current page immediately
       const pageBatch = [];
@@ -1487,7 +1507,7 @@ async function startScraping() {
           }, 10000);
         });
         
-        if (nextButton) {
+        if (nextButton && !isButtonDisabled(nextButton)) {
           console.log('Found next button, clicking...');
           nextButton.click();
           currentPage++;
@@ -1498,7 +1518,7 @@ async function startScraping() {
           }
           await waitForRowsToStabilize(5000, 2, 150);
         } else {
-          console.log('Next button not found after waiting, stopping scraping');
+          console.log('Next button not found or disabled, stopping scraping');
           isScrapingActive = false;
           break;
         }
