@@ -1054,7 +1054,7 @@ function closeCompanyKeywordPopover() {
   }
 }
 
-async function waitForCompanyKeywordPopoverValues(timeoutMs = 2500, intervalMs = 80) {
+async function waitForCompanyKeywordPopoverValues(timeoutMs = 1500, intervalMs = 60) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     const values = getCompanyKeywordPopoverValues();
@@ -1078,15 +1078,21 @@ async function waitForCompanyKeywordPopoverClosed(timeoutMs = 600, intervalMs = 
 }
 
 async function enrichCompanyKeywords(row, rowData) {
+  const timingStart = getNowMs();
   const keywordCell = getApolloCellByColumnId(row, APOLLO_COMPANY_KEYWORDS_COLUMN_ID, 'Company · Keywords');
   const companyName = rowData.Company || getApolloColumnText(row, APOLLO_COMPANY_COLUMN_ID, 'Company');
   const companyKey = (rowData.Apollo_Company_URL || companyName || '').toLowerCase();
   const visibleKeywords = extractVisibleCompanyKeywords(keywordCell);
   const hiddenCount = getHiddenCompanyKeywordCount(keywordCell);
+  const complete = (details = {}) => ({
+    hiddenCount,
+    elapsedMs: getNowMs() - timingStart,
+    ...details
+  });
 
   if (companyKey && companyKeywordsByCompany.has(companyKey)) {
     rowData['Company Keywords'] = companyKeywordsByCompany.get(companyKey);
-    return;
+    return complete({ cacheHit: true });
   }
 
   if (!hiddenCount) {
@@ -1095,7 +1101,7 @@ async function enrichCompanyKeywords(row, rowData) {
     if (companyKey) {
       companyKeywordsByCompany.set(companyKey, keywords);
     }
-    return;
+    return complete();
   }
 
   closeCompanyKeywordPopover();
@@ -1113,12 +1119,13 @@ async function enrichCompanyKeywords(row, rowData) {
       if (companyKey) {
         companyKeywordsByCompany.set(companyKey, keywords);
       }
-      return;
+      return complete({ popoverAttempted: true, popoverResolved: true });
     }
   }
 
   const fallbackKeywords = visibleKeywords.join(', ');
   rowData['Company Keywords'] = fallbackKeywords;
+  return complete({ popoverAttempted: true, popoverResolved: false });
 }
 
 function generateRowId(row) {
@@ -1195,25 +1202,33 @@ function getCurrentPageFromPagination() {
   return null;
 }
 
-// Wait for the whole table to stabilize (texts stop changing)
-async function waitForRowsToStabilize(maxWaitMs = 6000, samples = 2, intervalMs = 150) {
+function getResultsState() {
+  const rows = getApolloRows();
+  const meaningfulRows = rows.filter(isRowMeaningfullyLoaded);
+  return {
+    page: getCurrentPageFromPagination(),
+    rowCount: meaningfulRows.length,
+    firstRowSignature: meaningfulRows.length ? getRowTextSignature(meaningfulRows[0]) : '',
+    signature: meaningfulRows.map(getRowTextSignature).join('||')
+  };
+}
+
+// Wait for the currently rendered rows to stop changing. A last page may have
+// fewer than five rows, so one meaningful row is enough to prove it is ready.
+async function waitForRowsToStabilize(maxWaitMs = 6000, samples = 2, intervalMs = 100) {
   const start = Date.now();
   let lastSignature = '';
   let stableSamples = 0;
   while (Date.now() - start < maxWaitMs) {
-    const rows = getApolloRows();
-    const meaningfulRows = rows.filter(isRowMeaningfullyLoaded);
-    const signature = meaningfulRows
-      .map(getRowTextSignature)
-      .join('||');
-    if (meaningfulRows.length >= 5 && signature && signature === lastSignature) {
+    const state = getResultsState();
+    if (state.rowCount > 0 && state.signature && state.signature === lastSignature) {
       stableSamples += 1;
       if (stableSamples >= samples) {
         return true;
       }
     } else {
       stableSamples = 0;
-      lastSignature = signature;
+      lastSignature = state.signature;
     }
     await delay(intervalMs);
   }
@@ -1243,40 +1258,47 @@ async function waitForRowReady(row, maxWaitMs = 5000) {
   return isRowMeaningfullyLoaded(row);
 }
 
-async function waitForNextPageRows(previousPage, previousFirstRowSignature, timeoutMs = 15000, intervalMs = 250) {
+async function waitForResultsChange(previousState, timeoutMs = 15000, intervalMs = 100) {
   const start = Date.now();
   let lastStableSignature = '';
   let stableSamples = 0;
 
   while (Date.now() - start < timeoutMs) {
-    const currentPageFromDom = getCurrentPageFromPagination();
-    const rows = getApolloRows();
-    const meaningfulRows = rows.filter(isRowMeaningfullyLoaded);
-    const firstRowSignature = rows.length ? getRowTextSignature(rows[0]) : '';
-    const meaningfulSignature = meaningfulRows.map(getRowTextSignature).join('||');
-    const pageChanged = currentPageFromDom !== null && previousPage !== null && currentPageFromDom !== previousPage;
-    const rowsChanged = firstRowSignature && firstRowSignature !== previousFirstRowSignature;
-    const hasEnoughLoadedRows = meaningfulRows.length >= 10;
+    const state = getResultsState();
+    const pageChanged = state.page !== null && previousState.page !== null && state.page !== previousState.page;
+    const rowsChanged = state.firstRowSignature && state.firstRowSignature !== previousState.firstRowSignature;
 
-    if ((pageChanged || rowsChanged) && hasEnoughLoadedRows) {
-      if (meaningfulSignature && meaningfulSignature === lastStableSignature) {
+    if ((pageChanged || rowsChanged) && state.rowCount > 0) {
+      if (state.signature && state.signature === lastStableSignature) {
         stableSamples += 1;
         if (stableSamples >= 2) {
-          return true;
+          return { ready: true, state };
         }
       } else {
         stableSamples = 0;
-        lastStableSignature = meaningfulSignature;
+        lastStableSignature = state.signature;
       }
     } else {
       stableSamples = 0;
-      lastStableSignature = meaningfulSignature;
+      lastStableSignature = state.signature;
     }
 
     await delay(intervalMs);
   }
 
-  return false;
+  return { ready: false, state: getResultsState() };
+}
+
+async function waitForNextPageButton(timeoutMs = 2000, intervalMs = 100) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const button = document.querySelector('button[aria-label="Next"]');
+    if (button) {
+      return button;
+    }
+    await delay(intervalMs);
+  }
+  return null;
 }
 
 function isButtonDisabled(button) {
@@ -1372,7 +1394,7 @@ async function startScraping() {
       const pageTimingStart = getNowMs();
 
       // Wait for rows to finish rendering to avoid empty columns (lighter, faster)
-      const pageStable = await waitForRowsToStabilize(6000, 2, 150);
+      const pageStable = await waitForRowsToStabilize();
       const rows = getApolloRows().filter(isRowMeaningfullyLoaded);
       console.log(`Processing page ${currentPage}, found ${rows.length} rows. Total scraped so far: ${totalRowsScraped}`);
 
@@ -1385,6 +1407,12 @@ async function startScraping() {
       // Process all rows in current page immediately
       const pageBatch = [];
       const realtimeBatch = [];
+      const keywordTiming = {
+        elapsedMs: 0,
+        cacheHits: 0,
+        popovers: 0,
+        popoverTimeouts: 0
+      };
       for (const row of rows) {
         if (!isScrapingActive) {
           console.log('Scraping stopped by user');
@@ -1414,7 +1442,11 @@ async function startScraping() {
         }
         
         const basicData = getRowBasicData(row);
-        await enrichCompanyKeywords(row, basicData);
+        const keywordResult = await enrichCompanyKeywords(row, basicData);
+        keywordTiming.elapsedMs += keywordResult?.elapsedMs || 0;
+        keywordTiming.cacheHits += keywordResult?.cacheHit ? 1 : 0;
+        keywordTiming.popovers += keywordResult?.popoverAttempted ? 1 : 0;
+        keywordTiming.popoverTimeouts += keywordResult?.popoverAttempted && !keywordResult?.popoverResolved ? 1 : 0;
         const rowId = generateRowId(row);
         
         // Check if this row is already in the cache
@@ -1451,7 +1483,7 @@ async function startScraping() {
         dispatchRealtimeBatch(currentCid, realtimeBatch);
       }
 
-      console.log(`[TIMING] Page ${pageTimingPage} processed in ${formatElapsedTime(getNowMs() - pageTimingStart)} (${rows.length} rows scanned, ${pageBatch.length} new rows, stable=${pageStable ? 'yes' : 'no'}, mode=${scrapeMode})`);
+      console.log(`[TIMING] Page ${pageTimingPage} processed in ${formatElapsedTime(getNowMs() - pageTimingStart)} (${rows.length} rows scanned, ${pageBatch.length} new rows, stable=${pageStable ? 'yes' : 'no'}, mode=${scrapeMode}, keywords=${formatElapsedTime(keywordTiming.elapsedMs)}, popovers=${keywordTiming.popovers}, keyword-timeouts=${keywordTiming.popoverTimeouts}, keyword-cache-hits=${keywordTiming.cacheHits})`);
       
       // Check if we've reached the last page (based on DOM page monitoring)
       if (currentPage >= maxPages) {
@@ -1484,39 +1516,20 @@ async function startScraping() {
       // Only move to next page if we're not on the last page and scraping is still active
       if (currentPage < maxPages && isScrapingActive) {
         console.log('Moving to next page...');
-        console.log('Current next button selector:', 'button[aria-label="Next"]');
-        const previousPage = getCurrentPageFromPagination();
-        const currentRows = getApolloRows();
-        const previousFirstRowSignature = currentRows.length ? getRowTextSignature(currentRows[0]) : '';
-        
-        // Wait for next button to appear
-        let nextButton = null;
-        await new Promise((resolve) => {
-          const checkForButton = setInterval(() => {
-            nextButton = document.querySelector('button[aria-label="Next"]');
-            if (nextButton) {
-              clearInterval(checkForButton);
-              setTimeout(resolve, 1000); // Wait an extra second after finding button
-            }
-          }, 200); // Check every 200ms
-          
-          // Timeout after 10 seconds
-          setTimeout(() => {
-            clearInterval(checkForButton);
-            resolve();
-          }, 10000);
-        });
+        const previousState = getResultsState();
+        const navigationStart = getNowMs();
+        const nextButton = await waitForNextPageButton();
         
         if (nextButton && !isButtonDisabled(nextButton)) {
           console.log('Found next button, clicking...');
           nextButton.click();
           currentPage++;
           
-          const pageLoaded = await waitForNextPageRows(previousPage, previousFirstRowSignature, 15000, 250);
-          if (!pageLoaded) {
+          const pageLoad = await waitForResultsChange(previousState);
+          if (!pageLoad.ready) {
             console.warn('Timed out waiting for a meaningful next page load; continuing with best-effort row scan.');
           }
-          await waitForRowsToStabilize(5000, 2, 150);
+          console.log(`[TIMING] Pagination ${previousState.page ?? currentPage - 1}→${pageLoad.state.page ?? currentPage} completed in ${formatElapsedTime(getNowMs() - navigationStart)} (ready=${pageLoad.ready ? 'yes' : 'no'}, rows=${pageLoad.state.rowCount})`);
         } else {
           console.log('Next button not found or disabled, stopping scraping');
           isScrapingActive = false;
@@ -1587,11 +1600,18 @@ async function processExcludes() {
           await waitForButtonEnabled(element, 4000, 200);
         }
         console.log('Found save button, clicking...');
+        const previousState = getResultsState();
+        const refreshStart = getNowMs();
         element.click();
         
-        // Increase wait time after save to ensure changes are fully processed
-        console.log('Waiting for save to complete...');
-        await new Promise(resolve => setTimeout(resolve, 10000)); // Increased from 5000 to 10000
+        // Apollo refreshes the result table asynchronously after saving. Wait
+        // for a real page or row change instead of pausing for a fixed 10s.
+        console.log('Waiting for exclusion results to refresh...');
+        const refresh = await waitForResultsChange(previousState, 10000);
+        if (!refresh.ready) {
+          console.warn('Timed out waiting for exclusion results to refresh; continuing with the next iteration.');
+        }
+        console.log(`[TIMING] Exclusion refresh completed in ${formatElapsedTime(getNowMs() - refreshStart)} (ready=${refresh.ready ? 'yes' : 'no'}, page=${refresh.state.page ?? 'unknown'}, rows=${refresh.state.rowCount})`);
         
         // Clean up memory after save
         cleanupMemory({ preserveSessionState: true });
