@@ -23,6 +23,7 @@ const HOT_PATH_DEBUG = false;
 const realtimeQueue = [];
 let realtimeFlushInFlight = false;
 let realtimeRetryHandle = null;
+let scrapeStopReason = 'not-started';
 let columnNameOverrides = {};
 let securityChallengeObserver = null;
 let securityChallengeNotified = false;
@@ -31,8 +32,9 @@ let securityChallengeNotified = false;
 const APOLLO_ROW_SELECTOR = '[role="row"][aria-rowindex]';
 const APOLLO_CELL_SELECTOR = '[role="gridcell"]';
 const APOLLO_PAGE_COMBOBOX_SELECTOR = '[role="combobox"][aria-label="Current page"]';
-const APOLLO_PAGE_VALUE_SELECTOR = `${APOLLO_PAGE_COMBOBOX_SELECTOR} .zp_CsEot`;
+const APOLLO_PAGE_VALUE_SELECTOR = `${APOLLO_PAGE_COMBOBOX_SELECTOR} [data-input-box-main]`;
 const APOLLO_PAGE_SELECT_SELECTOR = 'select[aria-label="Current page"]';
+const APOLLO_TABLE_CONTENT_SELECTOR = '[data-interaction-boundary="Table Content"]';
 const APOLLO_COMPANY_COLUMN_ID = 'contact.account';
 const APOLLO_COMPANY_KEYWORDS_COLUMN_ID = 'account.keywords';
 const companyKeywordsByCompany = new Map();
@@ -458,6 +460,7 @@ function handleSecurityChallengeDetected() {
   // Centralized exit path when Apollo shows a security challenge.
   if (securityChallengeNotified) {
     if (isScrapingActive) {
+      scrapeStopReason = 'security-challenge';
       isScrapingActive = false;
       cleanupMemory({ resetSecurityChallengeState: false });
     }
@@ -481,6 +484,7 @@ function handleSecurityChallengeDetected() {
   }
 
   if (isScrapingActive) {
+    scrapeStopReason = 'security-challenge';
     isScrapingActive = false;
   }
 
@@ -589,6 +593,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // Stop immediately if Apollo Access Denied block is present
       if (isAccessDeniedPresent()) {
         const msg = 'Access Denied detected on page. Scraping has been stopped to prevent further actions. Please resolve the block before retrying.';
+        scrapeStopReason = 'access-denied';
         isScrapingActive = false;
         showScrapingStoppedWarning(msg);
         try { chrome.runtime.sendMessage({ type: 'error', message: msg }); } catch (e) {}
@@ -610,11 +615,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       apolloColumnIndexCache.clear();
       realtimeErrorNotified = false;
       totalRowsScraped = 0; // Reset total row count for new session
+      scrapeStopReason = 'running';
 
       if (scrapeMode === 'realtime' && !currentCid) {
         const warning = 'Realtime mode requires a CID before scraping can begin.';
         console.warn(warning);
         chrome.runtime.sendMessage({ type: 'error', message: warning }).catch(() => {});
+        scrapeStopReason = 'missing-cid';
         isScrapingActive = false;
         cleanupMemory();
         sendResponse({ ok: false, error: 'cid-missing' });
@@ -627,6 +634,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
     case 'stopScraping':
       console.log('Stop command received');
+      scrapeStopReason = 'manual-stop';
       isScrapingActive = false;
       if (!isScrapeLoopRunning) {
         cleanupMemory();
@@ -635,6 +643,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
     case 'stopAndExclude':
       console.log('Stop + exclude command received');
+      scrapeStopReason = 'manual-stop-and-exclude';
       stopAndExcludeRequested = true;
       isScrapingActive = false;
       if (!isScrapeLoopRunning) {
@@ -1163,6 +1172,20 @@ function getApolloRows() {
   return Array.from(document.querySelectorAll(APOLLO_ROW_SELECTOR));
 }
 
+function getApolloTableBusyElement() {
+  const tableContent = document.querySelector(APOLLO_TABLE_CONTENT_SELECTOR);
+  const treeGrid = document.querySelector('[role="treegrid"]');
+  return tableContent?.closest('[aria-busy]') || treeGrid?.closest('[aria-busy]') || null;
+}
+
+function getApolloTableBusyState() {
+  const busyElement = getApolloTableBusyElement();
+  if (!busyElement) {
+    return null;
+  }
+  return busyElement.getAttribute('aria-busy') === 'true';
+}
+
 function getRowTextSignature(row) {
   return Array.from(row.querySelectorAll(APOLLO_CELL_SELECTOR))
     .map(cell => cell.textContent.trim().replace(/\s+/g, ' '))
@@ -1209,22 +1232,43 @@ function getResultsState() {
     page: getCurrentPageFromPagination(),
     rowCount: meaningfulRows.length,
     firstRowSignature: meaningfulRows.length ? getRowTextSignature(meaningfulRows[0]) : '',
-    signature: meaningfulRows.map(getRowTextSignature).join('||')
+    signature: meaningfulRows.map(getRowTextSignature).join('||'),
+    tableBusy: getApolloTableBusyState()
   };
 }
 
-// Wait for the currently rendered rows to stop changing. A last page may have
-// fewer than five rows, so one meaningful row is enough to prove it is ready.
-async function waitForRowsToStabilize(maxWaitMs = 6000, samples = 2, intervalMs = 100) {
+function summarizeResultsState(state, { expectedPage = null, previousState = null } = {}) {
+  const signatureChanged = previousState
+    ? Boolean(state.signature && state.signature !== previousState.signature)
+    : null;
+  const firstRowChanged = previousState
+    ? Boolean(state.firstRowSignature && state.firstRowSignature !== previousState.firstRowSignature)
+    : null;
+  return {
+    expectedPage: expectedPage ?? 'unknown',
+    page: state.page ?? 'unknown',
+    rowCount: state.rowCount,
+    tableBusy: state.tableBusy === true ? 'yes' : state.tableBusy === false ? 'no' : 'unknown',
+    signatureChanged,
+    firstRowChanged
+  };
+}
+
+// Wait for Apollo to become idle and for the currently rendered rows to stop
+// changing. A last page may have fewer than five rows, so one meaningful row
+// is enough to prove it is ready once the table is no longer busy.
+async function waitForRowsToStabilize(maxWaitMs = 30000, samples = 2, intervalMs = 100) {
   const start = Date.now();
   let lastSignature = '';
   let stableSamples = 0;
+  let lastState = getResultsState();
   while (Date.now() - start < maxWaitMs) {
     const state = getResultsState();
-    if (state.rowCount > 0 && state.signature && state.signature === lastSignature) {
+    lastState = state;
+    if (state.tableBusy !== true && state.rowCount > 0 && state.signature && state.signature === lastSignature) {
       stableSamples += 1;
       if (stableSamples >= samples) {
-        return true;
+        return { ready: true, state };
       }
     } else {
       stableSamples = 0;
@@ -1232,8 +1276,7 @@ async function waitForRowsToStabilize(maxWaitMs = 6000, samples = 2, intervalMs 
     }
     await delay(intervalMs);
   }
-  // console.log('[WAIT] Rows stabilization timed out');
-  return false;
+  return { ready: false, state: lastState };
 }
 
 // Wait for a specific row to finish rendering its content/links
@@ -1258,17 +1301,45 @@ async function waitForRowReady(row, maxWaitMs = 5000) {
   return isRowMeaningfullyLoaded(row);
 }
 
-async function waitForResultsChange(previousState, timeoutMs = 15000, intervalMs = 100) {
+async function waitForResultsChange(
+  previousState,
+  {
+    expectedPage = null,
+    timeoutMs = 15000,
+    intervalMs = 100,
+    allowUnchangedIdle = false
+  } = {}
+) {
   const start = Date.now();
   let lastStableSignature = '';
   let stableSamples = 0;
+  let sawBusyState = previousState.tableBusy === true;
 
   while (Date.now() - start < timeoutMs) {
     const state = getResultsState();
-    const pageChanged = state.page !== null && previousState.page !== null && state.page !== previousState.page;
-    const rowsChanged = state.firstRowSignature && state.firstRowSignature !== previousState.firstRowSignature;
+    if (state.tableBusy === true) {
+      sawBusyState = true;
+      stableSamples = 0;
+      lastStableSignature = '';
+      await delay(intervalMs);
+      continue;
+    }
 
-    if ((pageChanged || rowsChanged) && state.rowCount > 0) {
+    const pageChanged = state.page !== null && previousState.page !== null && state.page !== previousState.page;
+    const expectedPageReached = expectedPage !== null && state.page === expectedPage;
+    const rowsChanged = state.firstRowSignature && state.firstRowSignature !== previousState.firstRowSignature;
+    const signatureChanged = state.signature && state.signature !== previousState.signature;
+    // Apollo can update the page control before it finishes replacing the
+    // rows. Treat the expected page, a changed first row, or a changed table
+    // signature as transition evidence, then require two stable samples.
+    const transitionDetected = expectedPageReached || pageChanged || rowsChanged || signatureChanged;
+    const stableAfterTransition = transitionDetected && state.rowCount > 0;
+    const refreshCompletedWithoutChange = allowUnchangedIdle
+      && sawBusyState
+      && state.rowCount > 0
+      && state.signature;
+
+    if (stableAfterTransition || refreshCompletedWithoutChange) {
       if (state.signature && state.signature === lastStableSignature) {
         stableSamples += 1;
         if (stableSamples >= 2) {
@@ -1289,11 +1360,46 @@ async function waitForResultsChange(previousState, timeoutMs = 15000, intervalMs
   return { ready: false, state: getResultsState() };
 }
 
+// Pagination has a stricter contract than an exclusion refresh: Apollo may
+// update its page control before replacing the old rows. Do not accept the
+// transition until the expected page has a new, stable row signature.
+async function waitForNextPageReady(previousState, expectedPage, timeoutMs = 30000, intervalMs = 100) {
+  const start = Date.now();
+  let lastSignature = '';
+  let stableSamples = 0;
+  let lastState = getResultsState();
+
+  while (Date.now() - start < timeoutMs) {
+    const state = getResultsState();
+    lastState = state;
+    const expectedPageReached = state.page === expectedPage;
+    const rowsChanged = Boolean(state.signature && state.signature !== previousState.signature);
+    const candidateReady = expectedPageReached
+      && state.tableBusy !== true
+      && state.rowCount > 0
+      && rowsChanged;
+
+    if (candidateReady && state.signature === lastSignature) {
+      stableSamples += 1;
+      if (stableSamples >= 2) {
+        return { ready: true, state };
+      }
+    } else {
+      stableSamples = 0;
+      lastSignature = state.signature;
+    }
+
+    await delay(intervalMs);
+  }
+
+  return { ready: false, state: lastState };
+}
+
 async function waitForNextPageButton(timeoutMs = 2000, intervalMs = 100) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     const button = document.querySelector('button[aria-label="Next"]');
-    if (button) {
+    if (button && getApolloTableBusyState() !== true) {
       return button;
     }
     await delay(intervalMs);
@@ -1375,6 +1481,7 @@ async function startScraping() {
       if (isAccessDeniedPresent()) {
         const msg = 'Access Denied detected on page. Scraping has been stopped to prevent further actions. Please resolve the block before retrying.';
         console.log(msg);
+        scrapeStopReason = 'access-denied';
         isScrapingActive = false;
         showScrapingStoppedWarning(msg);
         try { await chrome.runtime.sendMessage({ type: 'error', message: msg }); } catch (e) {}
@@ -1394,12 +1501,20 @@ async function startScraping() {
       const pageTimingStart = getNowMs();
 
       // Wait for rows to finish rendering to avoid empty columns (lighter, faster)
-      const pageStable = await waitForRowsToStabilize();
+      const pageStability = await waitForRowsToStabilize();
+      const pageStable = pageStability.ready;
+      if (!pageStable) {
+        console.warn(`[ROWS] Table did not become stable before the timeout; stopping instead of scraping potentially stale rows. state=${JSON.stringify(summarizeResultsState(pageStability.state, { expectedPage: currentPage }))}`);
+        scrapeStopReason = 'rows-stabilization-timeout';
+        isScrapingActive = false;
+        break;
+      }
       const rows = getApolloRows().filter(isRowMeaningfullyLoaded);
       console.log(`Processing page ${currentPage}, found ${rows.length} rows. Total scraped so far: ${totalRowsScraped}`);
 
       if (!rows.length) {
         console.warn('No Apollo rows detected; stopping instead of paginating an invalid or unloaded table.');
+        scrapeStopReason = 'no-rows';
         isScrapingActive = false;
         break;
       }
@@ -1496,6 +1611,7 @@ async function startScraping() {
         
         if (!excludeSuccess) {
           console.log('Exclude process failed, stopping scraping');
+          scrapeStopReason = 'exclude-failed';
           isScrapingActive = false;
           break;
         }
@@ -1524,14 +1640,20 @@ async function startScraping() {
           console.log('Found next button, clicking...');
           nextButton.click();
           currentPage++;
-          
-          const pageLoad = await waitForResultsChange(previousState);
+
+          const expectedPage = currentPage;
+          const pageLoad = await waitForNextPageReady(previousState, expectedPage);
+
           if (!pageLoad.ready) {
-            console.warn('Timed out waiting for a meaningful next page load; continuing with best-effort row scan.');
+            scrapeStopReason = 'pagination-timeout';
+            console.warn(`[PAGINATION] Stopping after no confirmed new stable page. state=${JSON.stringify(summarizeResultsState(pageLoad.state, { expectedPage, previousState }))}`);
+            isScrapingActive = false;
+            break;
           }
-          console.log(`[TIMING] Pagination ${previousState.page ?? currentPage - 1}→${pageLoad.state.page ?? currentPage} completed in ${formatElapsedTime(getNowMs() - navigationStart)} (ready=${pageLoad.ready ? 'yes' : 'no'}, rows=${pageLoad.state.rowCount})`);
+          console.log(`[TIMING] Pagination ${previousState.page ?? currentPage - 1}→${pageLoad.state.page ?? currentPage} completed in ${formatElapsedTime(getNowMs() - navigationStart)} (ready=yes, busy=${pageLoad.state.tableBusy === true ? 'yes' : 'no'}, rows=${pageLoad.state.rowCount}, rows-changed=yes)`);
         } else {
           console.log('Next button not found or disabled, stopping scraping');
+          scrapeStopReason = 'next-button-unavailable';
           isScrapingActive = false;
           break;
         }
@@ -1539,6 +1661,7 @@ async function startScraping() {
     }
   } catch (error) {
     console.error('Error during scraping:', error);
+    scrapeStopReason = 'scrape-error';
     isScrapingActive = false;
   } finally {
     isScrapeLoopRunning = false;
@@ -1546,7 +1669,7 @@ async function startScraping() {
       await runStopAndExclude();
     } else if (!isScrapingActive) {
       cleanupMemory();
-      console.log('Scraping stopped, memory cleaned');
+      console.log(`Scraping stopped (${scrapeStopReason}), memory cleaned`);
     }
   }
 }
@@ -1607,7 +1730,11 @@ async function processExcludes() {
         // Apollo refreshes the result table asynchronously after saving. Wait
         // for a real page or row change instead of pausing for a fixed 10s.
         console.log('Waiting for exclusion results to refresh...');
-        const refresh = await waitForResultsChange(previousState, 10000);
+        const refresh = await waitForResultsChange(previousState, {
+          timeoutMs: 10000,
+          intervalMs: 100,
+          allowUnchangedIdle: true
+        });
         if (!refresh.ready) {
           console.warn('Timed out waiting for exclusion results to refresh; continuing with the next iteration.');
         }
