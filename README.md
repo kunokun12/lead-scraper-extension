@@ -1,6 +1,6 @@
 # Apollo Scraper Extension
 
-A simple Chrome extension for scraping data from Apollo. This is for personal use only.
+A simple Chrome extension for scraping data from Apollo, Seamless, and Wiza. This is for personal use only.
 
 ## Installation
 
@@ -23,12 +23,15 @@ git clone https://github.com/kunokun12/apollo-scraper.git
 ### Before Starting
 - Make sure the company exclude filter is visible in Apollo before clicking "Start Scraping"
 - Required: Set your Apollo search settings as shown below before scraping. This ensures all required columns load consistently and the scraper captures complete data.
+- For Wiza, open `wiza.co/app` or a Wiza prospect page. Choose **Load 25 More**, **Load 50 More**, **Load 75 More**, or **Load 100 More**; 100 is the default. Wiza scraping continues through its Load More control until no more rows are available.
 
 ![Apollo Search Settings](Search%20Field.png)
 
 ### Settings
 - **Free/Non-working account**: Set maximum pages to 3
 - **Paid/Working account**: You can set up to 100 pages
+- **Automatic company exclusion**: Enabled by default. Apollo scraping automatically excludes a company after the configured number of leads (150 by default), then resumes with the next results.
+- **Wiza load size**: The selected Wiza batch size is remembered by the extension. Wiza lead LinkedIn URLs are kept in the LinkedIn URL column; X/Twitter and other social links are not substituted there.
 
 ### Customization
 - You can rename and remove columns in the table

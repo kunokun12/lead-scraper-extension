@@ -3,6 +3,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const stopBtn = document.getElementById('stopBtn');
     const stopExcludeBtn = document.getElementById('stopExcludeBtn');
     const maxPagesInput = document.getElementById('maxPages');
+    const autoExcludeEnabledInput = document.getElementById('autoExcludeEnabled');
+    const autoExcludeLimitInput = document.getElementById('autoExcludeLimit');
+    const wizaLoadSizeInput = document.getElementById('wizaLoadSize');
     const saveCSVBtn = document.getElementById('saveCSVBtn');
     const clearTableBtn = document.getElementById('clearTableBtn');
     const cidInput = document.getElementById('cidInput');
@@ -25,8 +28,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const DEFAULT_THEME = 'dark';
     const DEFAULT_MAX_PAGES = 100;
     const DEFAULT_MODE = 'realtime';
+    const DEFAULT_AUTO_EXCLUDE_ENABLED = true;
+    const DEFAULT_AUTO_EXCLUDE_LIMIT = 150;
+    const DEFAULT_WIZA_LOAD_SIZE = 100;
+    const WIZA_LOAD_SIZES = [25, 50, 75, 100];
     const SCRAPE_ZOOM_LEVEL = 0.25;
     const APOLLO_TAB_PATTERN = /^https:\/\/app\.apollo\.io\//i;
+    const SEAMLESS_TAB_PATTERN = /^https:\/\/(?:login\.)?seamless\.ai\/search\/contacts(?:[/?#]|$)/i;
+    const WIZA_TAB_PATTERN = /^https:\/\/(?:www\.)?wiza\.co\/app(?:[/?#]|$)/i;
 
     try {
         const queryTabId = Number.parseInt(new URLSearchParams(window.location.search).get('tabId') || '', 10);
@@ -45,7 +54,25 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    chrome.storage.local.get(['columnNames', 'themePreference', 'lastMaxPages', 'runModePreference'], result => {
+    function normalizeAutoExcludeLimit(value) {
+        const parsed = Number.parseInt(value, 10);
+        return Number.isFinite(parsed) && parsed >= 1 ? parsed : DEFAULT_AUTO_EXCLUDE_LIMIT;
+    }
+
+    function normalizeWizaLoadSize(value) {
+        const parsed = Number.parseInt(value, 10);
+        return WIZA_LOAD_SIZES.includes(parsed) ? parsed : DEFAULT_WIZA_LOAD_SIZE;
+    }
+
+    chrome.storage.local.get([
+        'columnNames',
+        'themePreference',
+        'lastMaxPages',
+        'runModePreference',
+        'autoExcludeEnabled',
+        'autoExcludeLimit',
+        'lastWizaLoadSize'
+    ], result => {
         if (result.columnNames) {
             columnNames = result.columnNames;
             refreshDisplayHeaders();
@@ -55,6 +82,11 @@ document.addEventListener('DOMContentLoaded', () => {
         } else {
             maxPagesInput.value = String(DEFAULT_MAX_PAGES);
         }
+        autoExcludeEnabledInput.checked = typeof result.autoExcludeEnabled === 'boolean'
+            ? result.autoExcludeEnabled
+            : DEFAULT_AUTO_EXCLUDE_ENABLED;
+        autoExcludeLimitInput.value = String(normalizeAutoExcludeLimit(result.autoExcludeLimit));
+        wizaLoadSizeInput.value = String(normalizeWizaLoadSize(result.lastWizaLoadSize));
         setSelectedMode(result.runModePreference || DEFAULT_MODE);
         applyTheme(result.themePreference || DEFAULT_THEME);
         updateModeState();
@@ -84,6 +116,10 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const tab = await resolveScrapeTab();
             if (!tab?.id) {
+                return [];
+            }
+
+            if (isWizaTab(tab) || isSeamlessTab(tab)) {
                 return [];
             }
 
@@ -165,6 +201,22 @@ document.addEventListener('DOMContentLoaded', () => {
         const value = Math.max(1, Number.parseInt(maxPagesInput.value || DEFAULT_MAX_PAGES, 10) || DEFAULT_MAX_PAGES);
         maxPagesInput.value = String(value);
         chrome.storage.local.set({ lastMaxPages: String(value) });
+    });
+
+    autoExcludeEnabledInput.addEventListener('change', () => {
+        chrome.storage.local.set({ autoExcludeEnabled: autoExcludeEnabledInput.checked });
+    });
+
+    autoExcludeLimitInput.addEventListener('change', () => {
+        const value = normalizeAutoExcludeLimit(autoExcludeLimitInput.value);
+        autoExcludeLimitInput.value = String(value);
+        chrome.storage.local.set({ autoExcludeLimit: value });
+    });
+
+    wizaLoadSizeInput.addEventListener('change', () => {
+        const value = normalizeWizaLoadSize(wizaLoadSizeInput.value);
+        wizaLoadSizeInput.value = String(value);
+        chrome.storage.local.set({ lastWizaLoadSize: value });
     });
 
     function createHeaderCell(key) {
@@ -345,14 +397,68 @@ document.addEventListener('DOMContentLoaded', () => {
         return APOLLO_TAB_PATTERN.test(getTabUrl(tab));
     }
 
+    function isSeamlessTab(tab) {
+        return SEAMLESS_TAB_PATTERN.test(getTabUrl(tab));
+    }
+
+    function isWizaTab(tab) {
+        return WIZA_TAB_PATTERN.test(getTabUrl(tab));
+    }
+
+    function isSupportedSearchTab(tab) {
+        return isApolloTab(tab) || isSeamlessTab(tab) || isWizaTab(tab);
+    }
+
+    function updateSiteControls(tab) {
+        const seamless = isSeamlessTab(tab);
+        const wiza = isWizaTab(tab);
+        const autoExcludeUnavailable = Boolean(tab && (seamless || wiza));
+        if (stopExcludeBtn) {
+            stopExcludeBtn.disabled = seamless || wiza;
+            stopExcludeBtn.title = wiza
+                ? 'Exclude processing is not available on Wiza.'
+                : seamless
+                    ? 'Exclude processing is not available on Seamless.'
+                    : '';
+        }
+        if (autoExcludeEnabledInput) {
+            autoExcludeEnabledInput.disabled = autoExcludeUnavailable;
+            autoExcludeEnabledInput.title = autoExcludeUnavailable
+                ? 'Automatic company exclusion is only available on Apollo.'
+                : '';
+        }
+        if (autoExcludeLimitInput) {
+            autoExcludeLimitInput.disabled = autoExcludeUnavailable;
+            autoExcludeLimitInput.title = autoExcludeUnavailable
+                ? 'Automatic company exclusion is only available on Apollo.'
+                : '';
+        }
+        if (maxPagesInput) {
+            maxPagesInput.disabled = seamless || wiza;
+            maxPagesInput.title = wiza
+                ? 'Wiza scraping continues through Load More until no more rows are available.'
+                : seamless
+                    ? 'Seamless scraping continues until the Next button is unavailable.'
+                    : '';
+        }
+        if (wizaLoadSizeInput) {
+            wizaLoadSizeInput.disabled = !wiza;
+            wizaLoadSizeInput.title = wiza
+                ? 'Choose how many Wiza leads to load per batch.'
+                : 'Only used when the target tab is Wiza.';
+        }
+    }
+
     function setTargetTab(tab) {
         scrapeTabId = typeof tab?.id === 'number' ? tab.id : null;
         if (!tab) {
+            updateSiteControls(null);
             activeTabLabel.textContent = 'No page tab selected';
             return;
         }
 
         const url = getTabUrl(tab);
+        updateSiteControls(tab);
         let label = tab.title?.trim() || url || `Tab ${tab.id}`;
         try {
             const hostname = new URL(url).hostname.replace(/^www\./, '');
@@ -378,8 +484,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const tabs = await chrome.tabs.query({});
         const pageTabs = tabs.filter(isPageTab);
-        const chosenTab = pageTabs.find(tab => tab.active && isApolloTab(tab))
-            || pageTabs.find(isApolloTab)
+        const chosenTab = pageTabs.find(tab => tab.active && isSupportedSearchTab(tab))
+            || pageTabs.find(isSupportedSearchTab)
             || pageTabs.find(tab => tab.active)
             || pageTabs[0]
             || null;
@@ -398,7 +504,7 @@ document.addEventListener('DOMContentLoaded', () => {
             try {
                 await chrome.scripting.executeScript({
                     target: { tabId },
-                    files: ['content.js']
+                    files: ['wiza-helpers.js', 'content.js']
                 });
                 await chrome.scripting.insertCSS({
                     target: { tabId },
@@ -489,30 +595,35 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const tab = await resolveScrapeTab();
             if (!tab) {
-                alert('Open Apollo in a browser tab, then try again.');
+                alert('Open an Apollo, Seamless contacts-search, or Wiza app tab, then try again.');
                 return;
             }
 
             setTargetTab(tab);
             await applyScrapeZoom(tab.id);
             await injectContentScript(tab.id);
-            const locationFilterResponse = await chrome.tabs.sendMessage(tab.id, {
-                action: 'checkLocationFilter'
-            });
+            if (isApolloTab(tab)) {
+                const locationFilterResponse = await chrome.tabs.sendMessage(tab.id, {
+                    action: 'checkLocationFilter'
+                });
 
-            if (locationFilterResponse?.ok && locationFilterResponse.hasLocationFilter === false) {
-                const proceedWithoutLocation = confirm('No Apollo location filter was detected. Are you sure you want to scrape without a location filter?');
-                if (!proceedWithoutLocation) {
-                    await restoreScrapeZoom();
-                    return;
+                if (locationFilterResponse?.ok && locationFilterResponse.hasLocationFilter === false) {
+                    const proceedWithoutLocation = confirm('No Apollo location filter was detected. Are you sure you want to scrape without a location filter?');
+                    if (!proceedWithoutLocation) {
+                        await restoreScrapeZoom();
+                        return;
+                    }
                 }
             }
 
             const startResponse = await chrome.tabs.sendMessage(tab.id, {
                 action: 'startScraping',
                 maxPages: maxPagesInput.value,
+                wizaLoadSize: normalizeWizaLoadSize(wizaLoadSizeInput.value),
                 mode: currentMode,
-                cid: currentCid
+                cid: currentCid,
+                autoExcludeEnabled: autoExcludeEnabledInput.checked,
+                autoExcludeLimit: normalizeAutoExcludeLimit(autoExcludeLimitInput.value)
             });
             if (startResponse?.ok === false) {
                 await restoreScrapeZoom();
@@ -520,7 +631,7 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (error) {
             await restoreScrapeZoom();
             console.error('Error:', error);
-            alert('Error: Open Apollo in a normal browser tab and keep that tab available while scraping.');
+            alert('Error: Open Apollo, Seamless, or Wiza in a normal browser tab and keep that tab available while scraping.');
         }
     });
 

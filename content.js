@@ -16,6 +16,11 @@ let realtimeErrorNotified = false;
 const MAX_ITERATIONS = Infinity; // Allow infinite iterations until stopped
 // const MAX_ROWS_LIMIT = 2000; // Maximum number of rows to scrape before stopping - REMOVED
 let totalRowsScraped = 0; // Track total rows scraped across all iterations
+const DEFAULT_AUTO_EXCLUDE_LIMIT = 150;
+let autoExcludeEnabled = true;
+let autoExcludeLimit = DEFAULT_AUTO_EXCLUDE_LIMIT;
+let companyLeadCounts = new Map();
+let companyWebsitesByCompany = new Map();
 const REALTIME_REQUEST_TIMEOUT_MS = 6000;
 const REALTIME_RETRY_DELAY_MS = 4000;
 const REALTIME_MAX_BATCH_SIZE = 250;
@@ -27,6 +32,9 @@ let scrapeStopReason = 'not-started';
 let columnNameOverrides = {};
 let securityChallengeObserver = null;
 let securityChallengeNotified = false;
+let activeScrapeSite = 'apollo';
+let wizaLoadSize = 100;
+let wizaSessionId = '';
 // Apollo's zp_* classes are generated and change between deployments. Use the
 // stable accessibility attributes exposed by the table instead.
 const APOLLO_ROW_SELECTOR = '[role="row"][aria-rowindex]';
@@ -37,6 +45,17 @@ const APOLLO_PAGE_SELECT_SELECTOR = 'select[aria-label="Current page"]';
 const APOLLO_TABLE_CONTENT_SELECTOR = '[data-interaction-boundary="Table Content"]';
 const APOLLO_COMPANY_COLUMN_ID = 'contact.account';
 const APOLLO_COMPANY_KEYWORDS_COLUMN_ID = 'account.keywords';
+const SEAMLESS_ROW_SELECTOR = 'div[class*="TableBodyRow__TBodyTr"]';
+const SEAMLESS_CELL_SELECTOR = 'div[class*="common__Td"]';
+const SEAMLESS_HEADER_ROW_SELECTOR = 'div[class*="TableHeader__THead"] > div';
+const SEAMLESS_HEADER_CELL_SELECTOR = 'div[class*="common__Th"]';
+const SEAMLESS_NEXT_BUTTON_SELECTOR = 'button.tablescraper-next-button';
+const SEAMLESS_PAGINATION_BUTTON_SELECTOR = 'div[class*="DataTablePagination"] button';
+const SEAMLESS_SCROLL_CONTAINER_SELECTOR = 'div[class*="DataTable__ScrollContainer"]';
+const WIZA_ROW_SELECTOR = 'tr[role="row"][data-pc-section="bodyrow"]';
+const WIZA_HEADER_SELECTOR = 'thead th[role="columnheader"]';
+const WIZA_SCROLL_CONTAINER_SELECTOR = '[data-pc-name="virtualscroller"], .p-virtualscroller, .p-datatable-table-container, [data-pc-section="tablecontainer"]';
+const WIZA_LOAD_SIZE_OPTIONS = [25, 50, 75, 100];
 const companyKeywordsByCompany = new Map();
 const apolloColumnIndexCache = new Map();
 
@@ -94,6 +113,35 @@ function getHostFromUrl(urlString) {
 
 function hostMatchesDomain(host, domain) {
   return host === domain || host.endsWith(`.${domain}`);
+}
+
+function isSeamlessSearchPage() {
+  try {
+    const url = new URL(window.location.href);
+    return hostMatchesDomain(url.hostname.toLowerCase(), 'seamless.ai')
+      && /^\/search\/contacts(?:\/|$)/i.test(url.pathname);
+  } catch (error) {
+    return false;
+  }
+}
+
+function isWizaAppPage() {
+  return Boolean(globalThis.WizaScraperHelpers?.isWizaUrl?.(window.location.href));
+}
+
+function getCurrentScrapeSite() {
+  if (isWizaAppPage()) {
+    return 'wiza';
+  }
+  return isSeamlessSearchPage() ? 'seamless' : 'apollo';
+}
+
+function isSeamlessScrape() {
+  return activeScrapeSite === 'seamless';
+}
+
+function isWizaScrape() {
+  return activeScrapeSite === 'wiza';
 }
 
 function isSocialHost(host) {
@@ -247,6 +295,48 @@ function collectWebsitesForExcludes(rowData) {
     .map(url => url.trim())
     .filter(Boolean)
     .forEach(url => collectedWebsites.add(url));
+}
+
+function collectCompanyWebsiteForExcludes(rowData, companyKey) {
+  if (!companyKey || !rowData?.Website) {
+    return;
+  }
+
+  if (!companyWebsitesByCompany.has(companyKey)) {
+    companyWebsitesByCompany.set(companyKey, new Set());
+  }
+
+  rowData.Website
+    .split(', ')
+    .map(url => url.trim())
+    .filter(Boolean)
+    .forEach(url => companyWebsitesByCompany.get(companyKey).add(url));
+}
+
+function getCompanyIdentity(rowData) {
+  const companyUrl = normalizeUrl(rowData?.Apollo_Company_URL || '').toLowerCase();
+  if (companyUrl) {
+    return `url:${companyUrl}`;
+  }
+
+  const companyName = String(rowData?.Company || '')
+    .replace(/\u00A0/g, ' ')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  return companyName ? `name:${companyName}` : '';
+}
+
+function countLeadForCompany(rowData) {
+  const companyKey = getCompanyIdentity(rowData);
+  if (!companyKey) {
+    return { companyKey: '', count: 0 };
+  }
+
+  const count = (companyLeadCounts.get(companyKey) || 0) + 1;
+  companyLeadCounts.set(companyKey, count);
+  return { companyKey, count };
 }
 
 function dispatchRealtimeBatch(cid, rows) {
@@ -569,16 +659,29 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: true });
       return false;
     case 'startScraping':
-      // Apollo's generated classes change; identify the field by its semantic label.
-      const excludeTextArea = findExcludeTextArea();
-      
-      if (!excludeTextArea) {
-        chrome.runtime.sendMessage({
-          type: 'error',
-          message: 'Please open the exclude text area first before starting the scraper'
-        });
-        sendResponse({ ok: false, error: 'exclude-area-missing' });
+      activeScrapeSite = getCurrentScrapeSite();
+
+      if (activeScrapeSite === 'wiza' && (isScrapingActive || isScrapeLoopRunning)) {
+        logWiza('START_REJECTED', {
+          reason: 'scrape-already-active',
+          existingSession: wizaSessionId || null
+        }, 'warn');
+        sendResponse({ ok: false, error: 'scrape-already-active' });
         return false;
+      }
+
+      if (activeScrapeSite === 'apollo') {
+        // Apollo's generated classes change; identify the field by its semantic label.
+        const excludeTextArea = findExcludeTextArea();
+
+        if (!excludeTextArea) {
+          chrome.runtime.sendMessage({
+            type: 'error',
+            message: 'Please open the exclude text area first before starting the scraper'
+          });
+          sendResponse({ ok: false, error: 'exclude-area-missing' });
+          return false;
+        }
       }
 
       securityChallengeNotified = false;
@@ -607,12 +710,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       scrapeIteration = 1;
       isScrapingActive = true;
       maxPages = parseInt(message.maxPages);
+      const requestedWizaLoadSize = Number.parseInt(message.wizaLoadSize, 10);
+      wizaLoadSize = WIZA_LOAD_SIZE_OPTIONS.includes(requestedWizaLoadSize)
+        ? requestedWizaLoadSize
+        : 100;
       scrapeMode = message.mode === 'realtime' ? 'realtime' : 'save';
       currentCid = typeof message.cid === 'string' ? message.cid.trim() : '';
+      autoExcludeEnabled = message.autoExcludeEnabled !== false;
+      const requestedAutoExcludeLimit = Number.parseInt(message.autoExcludeLimit, 10);
+      autoExcludeLimit = Number.isFinite(requestedAutoExcludeLimit) && requestedAutoExcludeLimit >= 1
+        ? requestedAutoExcludeLimit
+        : DEFAULT_AUTO_EXCLUDE_LIMIT;
       scrapedRowIds.clear();
       collectedWebsites.clear();
       companyKeywordsByCompany.clear();
       apolloColumnIndexCache.clear();
+      companyLeadCounts = new Map();
       realtimeErrorNotified = false;
       totalRowsScraped = 0; // Reset total row count for new session
       scrapeStopReason = 'running';
@@ -643,6 +756,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
     case 'stopAndExclude':
       console.log('Stop + exclude command received');
+      if (isSeamlessScrape() || isSeamlessSearchPage() || isWizaScrape() || isWizaAppPage()) {
+        console.log('Ignoring exclude action on the active non-Apollo site. Stopping the scrape only.');
+        scrapeStopReason = 'manual-stop';
+        stopAndExcludeRequested = false;
+        isScrapingActive = false;
+        if (!isScrapeLoopRunning) {
+          cleanupMemory();
+        }
+        sendResponse({ ok: true, stopped: true, excluded: false });
+        return false;
+      }
       scrapeStopReason = 'manual-stop-and-exclude';
       stopAndExcludeRequested = true;
       isScrapingActive = false;
@@ -819,8 +943,10 @@ function clickHandler(e, mode) {
   console.log('Click handler called with mode:', mode);
   
   if (mode === 'next') {
-    // Store the button selector with aria-label="Next"
-    nextButtonSelector = 'button[aria-label="Next"]';
+    // Apollo and Seamless expose different stable pagination selectors.
+    nextButtonSelector = isSeamlessSearchPage()
+      ? SEAMLESS_NEXT_BUTTON_SELECTOR
+      : 'button[aria-label="Next"]';
     console.log('Stored next button selector:', nextButtonSelector);
   }
   
@@ -844,6 +970,160 @@ function clickHandler(e, mode) {
     type: 'nextButtonSelected',
     selector: nextButtonSelector
   });
+}
+
+function getSeamlessCells(row) {
+  if (!row) {
+    return [];
+  }
+  return Array.from(row.children).filter(child => child.matches(SEAMLESS_CELL_SELECTOR));
+}
+
+function getWizaCells(row) {
+  if (!row) {
+    return [];
+  }
+  return Array.from(row.children).filter(child => child.matches('td[role="cell"]'));
+}
+
+function getWizaHeaderLabels() {
+  return Array.from(document.querySelectorAll(WIZA_HEADER_SELECTOR))
+    .map(header => globalThis.WizaScraperHelpers?.normalizeText?.(header.textContent) || '');
+}
+
+function getWizaRowBasicData(row) {
+  const basicData = {
+    'LinkedIn URL': '',
+    'LinkedIn Company': '',
+    Website: ''
+  };
+  const cells = getWizaCells(row);
+  const headers = getWizaHeaderLabels();
+
+  cells.forEach((cell, index) => {
+    const text = globalThis.WizaScraperHelpers?.normalizeText?.(cell.textContent)
+      || normalizeApolloText(cell.textContent);
+    const urls = collectUrlsFromElement(cell);
+    const label = headers[index] || (text || urls.length ? `Column_${index + 1}` : '');
+    const urlClassification = globalThis.WizaScraperHelpers?.classifyUrls?.(urls) || {
+      linkedinPeople: [],
+      linkedinCompany: [],
+      websites: [],
+      social: []
+    };
+
+    // The first and last Wiza cells are selection/action cells without a
+    // user-facing column. Do not emit generated empty columns for them.
+    if (index === 0 || !label) {
+      return;
+    }
+
+    if (urlClassification.linkedinPeople.length && !basicData['LinkedIn URL']) {
+      basicData['LinkedIn URL'] = urlClassification.linkedinPeople[0];
+    }
+    if (urlClassification.linkedinCompany.length && !basicData['LinkedIn Company']) {
+      basicData['LinkedIn Company'] = urlClassification.linkedinCompany[0];
+    }
+    if (urlClassification.websites.length && !basicData.Website) {
+      basicData.Website = urlClassification.websites[0];
+    }
+
+    // Wiza's social icons are links with no visible text. Keep the visible
+    // Wiza columns, but never copy X/Facebook/etc. into the lead LinkedIn
+    // field or into a generic fallback URL field.
+    if (label && label !== 'Column_' + (index + 1)) {
+      basicData[label] = text;
+    } else if (text) {
+      basicData[`Column_${index + 1}_Text`] = text;
+    }
+  });
+
+  return basicData;
+}
+
+function getSeamlessHeaderLabels() {
+  const headerRow = document.querySelector(SEAMLESS_HEADER_ROW_SELECTOR);
+  if (!headerRow) {
+    return [];
+  }
+  return Array.from(headerRow.children)
+    .filter(child => child.matches(SEAMLESS_HEADER_CELL_SELECTOR))
+    .map(cell => normalizeSeamlessText(cell.textContent));
+}
+
+function normalizeSeamlessText(text) {
+  return (text || '')
+    .replace(/\u00A0/g, ' ')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getUniqueDataKey(label, index, usedKeys) {
+  const baseKey = label || `Column_${index + 1}`;
+  let key = baseKey;
+  let suffix = 2;
+  while (usedKeys.has(key)) {
+    key = `${baseKey} (${suffix})`;
+    suffix += 1;
+  }
+  usedKeys.add(key);
+  return key;
+}
+
+function getSeamlessRowBasicData(row) {
+  const basicData = {
+    'LinkedIn URL': '',
+    'LinkedIn Company': ''
+  };
+  const cells = getSeamlessCells(row);
+  const headers = getSeamlessHeaderLabels();
+  const usedKeys = new Set();
+
+  cells.forEach((cell, index) => {
+    const label = headers[index] || '';
+    const isCheckboxCell = index === 0;
+    const isActionsCell = label.toLowerCase() === 'actions'
+      || Boolean(cell.querySelector('button[class*="FindResearchButton"]'));
+    if (isCheckboxCell || isActionsCell) {
+      return;
+    }
+
+    const cleanText = normalizeSeamlessText(cell.textContent);
+    const urls = collectUrlsFromElement(cell)
+      .map(url => url.trim())
+      .filter(Boolean)
+      .filter((url, urlIndex, allUrls) => allUrls.indexOf(url) === urlIndex);
+    const urlClassification = classifyUrls(urls);
+    const normalizedLabel = label.toLowerCase();
+
+    // Keep Apollo-compatible derived fields while preserving the original
+    // visible Seamless social columns. Only the matching social column may
+    // populate each field, so a contact profile cannot become a company URL
+    // and vice versa.
+    if (normalizedLabel === 'contact socials' && urlClassification.linkedinPeople.length) {
+      basicData['LinkedIn URL'] = urlClassification.linkedinPeople[0];
+    }
+    if (normalizedLabel === 'company social' && urlClassification.linkedinCompany.length) {
+      basicData['LinkedIn Company'] = urlClassification.linkedinCompany[0];
+    }
+
+    const outputLabel = {
+      title: 'Job Title',
+      industries: 'Industry',
+      'sic codes': 'SIC Code',
+      'employee size': 'Company Size',
+      revenue: 'Source Revenue',
+      'contact location': 'Location'
+    }[normalizedLabel] || label;
+    const key = getUniqueDataKey(outputLabel, index, usedKeys);
+
+    // Keep the visible cell value. Social cells have icon-only links, so use
+    // their visible hrefs when they do not expose text.
+    basicData[key] = cleanText || urls.join(', ');
+  });
+
+  return basicData;
 }
 
 function getRowBasicData(row) {
@@ -1139,7 +1419,13 @@ async function enrichCompanyKeywords(row, rowData) {
 
 function generateRowId(row) {
   try {
-    const texts = Array.from(row.querySelectorAll(APOLLO_CELL_SELECTOR))
+    if (isWizaScrape()) {
+      const wizaIndex = row?.getAttribute('data-p-index') || row?.getAttribute('data-index');
+      if (wizaIndex !== null && wizaIndex !== '') {
+        return `wiza:${wizaIndex}`;
+      }
+    }
+    const texts = getActiveRowCells(row)
       .map(el => el.textContent.trim())
       .join('|');
     
@@ -1172,6 +1458,38 @@ function getApolloRows() {
   return Array.from(document.querySelectorAll(APOLLO_ROW_SELECTOR));
 }
 
+function getWizaRows() {
+  return Array.from(document.querySelectorAll(WIZA_ROW_SELECTOR));
+}
+
+function getSeamlessRows() {
+  return Array.from(document.querySelectorAll(SEAMLESS_ROW_SELECTOR));
+}
+
+function getSeamlessNextButtons() {
+  const candidates = Array.from(document.querySelectorAll(
+    `${SEAMLESS_NEXT_BUTTON_SELECTOR}, ${SEAMLESS_PAGINATION_BUTTON_SELECTOR}`
+  ));
+  const uniqueCandidates = Array.from(new Set(candidates));
+  return uniqueCandidates.filter(button => normalizeSeamlessText(button.textContent).toLowerCase() === 'next');
+}
+
+function getActiveRows() {
+  if (isWizaScrape()) {
+    return getWizaRows();
+  }
+  return isSeamlessScrape() ? getSeamlessRows() : getApolloRows();
+}
+
+function getActiveRowCells(row) {
+  if (isWizaScrape()) {
+    return getWizaCells(row);
+  }
+  return isSeamlessScrape()
+    ? getSeamlessCells(row)
+    : Array.from(row?.querySelectorAll(APOLLO_CELL_SELECTOR) || []);
+}
+
 function getApolloTableBusyElement() {
   const tableContent = document.querySelector(APOLLO_TABLE_CONTENT_SELECTOR);
   const treeGrid = document.querySelector('[role="treegrid"]');
@@ -1186,14 +1504,21 @@ function getApolloTableBusyState() {
   return busyElement.getAttribute('aria-busy') === 'true';
 }
 
+function getActiveTableBusyState() {
+  if (isWizaScrape() || isSeamlessScrape()) {
+    return null;
+  }
+  return getApolloTableBusyState();
+}
+
 function getRowTextSignature(row) {
-  return Array.from(row.querySelectorAll(APOLLO_CELL_SELECTOR))
+  return getActiveRowCells(row)
     .map(cell => cell.textContent.trim().replace(/\s+/g, ' '))
     .join('|');
 }
 
 function getMeaningfulCellCount(row) {
-  return Array.from(row.querySelectorAll(APOLLO_CELL_SELECTOR))
+  return getActiveRowCells(row)
     .filter(cell => cell.textContent.trim().replace(/\s+/g, ' ').length > 0)
     .length;
 }
@@ -1206,10 +1531,35 @@ function isRowMeaningfullyLoaded(row) {
   if (meaningfulCells >= 3) {
     return true;
   }
-  return row.querySelectorAll(`${APOLLO_CELL_SELECTOR} a[href]`).length > 0;
+  return getActiveRowCells(row).some(cell => cell.querySelector('a[href]'));
 }
 
 function getCurrentPageFromPagination() {
+  if (isWizaScrape()) {
+    return null;
+  }
+  if (isSeamlessScrape()) {
+    try {
+      const urlPage = new URL(window.location.href).searchParams.get('page');
+      const parsedUrlPage = urlPage ? parseInt(urlPage, 10) : NaN;
+      if (!Number.isNaN(parsedUrlPage)) {
+        return parsedUrlPage;
+      }
+    } catch (error) {
+      // Fall back to the rendered range when the URL is not available.
+    }
+
+    const renderedText = normalizeSeamlessText(document.body?.textContent || '');
+    const rangeMatch = renderedText.match(/Showing\s+(\d+)\s*-\s*(\d+)\s+of\s+(\d+)/i);
+    if (rangeMatch) {
+      const start = parseInt(rangeMatch[1], 10);
+      const end = parseInt(rangeMatch[2], 10);
+      const pageSize = Math.max(1, end - start + 1);
+      return Math.floor((start - 1) / pageSize) + 1;
+    }
+    return null;
+  }
+
   const comboValue = document.querySelector(APOLLO_PAGE_VALUE_SELECTOR)?.textContent?.trim();
   const comboParsed = comboValue ? parseInt(comboValue.replace(/[^0-9]/g, ''), 10) : NaN;
   if (!Number.isNaN(comboParsed)) {
@@ -1226,14 +1576,14 @@ function getCurrentPageFromPagination() {
 }
 
 function getResultsState() {
-  const rows = getApolloRows();
+  const rows = getActiveRows();
   const meaningfulRows = rows.filter(isRowMeaningfullyLoaded);
   return {
     page: getCurrentPageFromPagination(),
     rowCount: meaningfulRows.length,
     firstRowSignature: meaningfulRows.length ? getRowTextSignature(meaningfulRows[0]) : '',
     signature: meaningfulRows.map(getRowTextSignature).join('||'),
-    tableBusy: getApolloTableBusyState()
+    tableBusy: getActiveTableBusyState()
   };
 }
 
@@ -1279,6 +1629,701 @@ async function waitForRowsToStabilize(maxWaitMs = 30000, samples = 2, intervalMs
   return { ready: false, state: lastState };
 }
 
+function getWizaScrollContainer() {
+  const containers = Array.from(document.querySelectorAll(WIZA_SCROLL_CONTAINER_SELECTOR));
+  return containers.find(container => {
+    if (!isElementVisible(container)) {
+      return false;
+    }
+    return container.scrollHeight > container.clientHeight + 1;
+  }) || containers.find(isElementVisible) || null;
+}
+
+function formatWizaLogDetails(details = {}) {
+  try {
+    return JSON.stringify(details);
+  } catch (error) {
+    return JSON.stringify({ details: 'unserializable' });
+  }
+}
+
+function logWiza(phase, details = {}, level = 'log') {
+  const message = `[WIZA][session=${wizaSessionId || 'unknown'}][${phase}] ${formatWizaLogDetails(details)}`;
+  (console[level] || console.log)(message);
+}
+
+function getWizaElementMetrics(element) {
+  if (!element) {
+    return null;
+  }
+  const rect = element.getBoundingClientRect();
+  return {
+    top: Math.round(rect.top),
+    bottom: Math.round(rect.bottom),
+    width: Math.round(rect.width),
+    height: Math.round(rect.height),
+    inViewport: rect.bottom > 0 && rect.top < window.innerHeight
+  };
+}
+
+function getWizaScrollMetrics(container) {
+  if (!container) {
+    return null;
+  }
+  return {
+    scrollTop: Math.round(container.scrollTop),
+    clientHeight: Math.round(container.clientHeight),
+    scrollHeight: Math.round(container.scrollHeight),
+    atBottom: container.scrollTop >= container.scrollHeight - container.clientHeight - 1
+  };
+}
+
+function getWizaLoadButtons(size = null) {
+  const expectedLabel = size === null
+    ? null
+    : (globalThis.WizaScraperHelpers?.getLoadButtonLabel?.(size) || `Load ${size} More`);
+  return Array.from(document.querySelectorAll('button'))
+    .filter(button => {
+      const text = normalizeApolloText(button.textContent);
+      const isLoadButton = globalThis.WizaScraperHelpers?.isLoadButtonLabel?.(text)
+        || /^Load\s+\d+\s+More$/i.test(text);
+      return isLoadButton
+        && button.getAttribute('data-pc-name') !== 'pcdropdown'
+        && !button.closest('[role="menu"], [data-pc-name="menu"], ul')
+        && (!expectedLabel || text === expectedLabel);
+    });
+}
+
+function getWizaLoadButton(size = null) {
+  const buttons = getWizaLoadButtons(size);
+  return buttons.find(isElementVisible) || buttons[0] || null;
+}
+
+function getWizaDropdownButton(loadButton) {
+  const splitButton = loadButton?.closest('[data-pc-name="splitbutton"]');
+  const scoped = splitButton?.querySelector('button[data-pc-name="pcdropdown"]');
+  if (scoped && isElementVisible(scoped)) {
+    return scoped;
+  }
+  return Array.from(document.querySelectorAll('button[data-pc-name="pcdropdown"]'))
+    .find(button => isElementVisible(button)) || null;
+}
+
+function getWizaMenuOption(size) {
+  const expectedLabel = globalThis.WizaScraperHelpers?.getLoadButtonLabel?.(size) || `Load ${size} More`;
+  return Array.from(document.querySelectorAll('[role="menuitem"], [data-pc-section="menuitem"], li, button'))
+    .filter(element => {
+      if (element.getAttribute('data-pc-name') === 'pcbutton') {
+        return false;
+      }
+      return normalizeApolloText(element.textContent) === expectedLabel && isElementVisible(element);
+    })
+    .sort((left, right) => {
+      const leftMenu = left.closest('[role="menu"], [data-pc-name="menu"]') ? 0 : 1;
+      const rightMenu = right.closest('[role="menu"], [data-pc-name="menu"]') ? 0 : 1;
+      return leftMenu - rightMenu;
+    })[0] || null;
+}
+
+async function waitForWizaLoadButton(size = null, timeoutMs = 5000, intervalMs = 100) {
+  const start = Date.now();
+  while (isScrapingActive && Date.now() - start < timeoutMs) {
+    const button = getWizaLoadButton(size);
+    if (button) {
+      return button;
+    }
+    await delay(intervalMs);
+  }
+  return null;
+}
+
+async function revealWizaLoadButton(size, timeoutMs = 5000) {
+  const start = Date.now();
+  let scrollAttempts = 0;
+  while (isScrapingActive && Date.now() - start < timeoutMs) {
+    const button = getWizaLoadButton(size);
+    if (button) {
+      const metricsBefore = getWizaElementMetrics(button);
+      logWiza('LOAD_BUTTON_FOUND', {
+        selectedSize: size,
+        label: normalizeApolloText(button.textContent),
+        enabled: !isButtonDisabled(button),
+        metrics: metricsBefore
+      });
+
+      if (!metricsBefore?.inViewport) {
+        logWiza('SCROLL_TO_LOAD_BUTTON', {
+          attempt: scrollAttempts + 1,
+          before: metricsBefore
+        });
+        button.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+        await delay(120);
+      }
+
+      const metricsAfter = getWizaElementMetrics(button);
+      logWiza('LOAD_BUTTON_READY', {
+        selectedSize: size,
+        visible: isElementVisible(button),
+        enabled: !isButtonDisabled(button),
+        metrics: metricsAfter
+      });
+      if (isElementVisible(button) && metricsAfter?.inViewport) {
+        return button;
+      }
+    } else {
+      const container = getWizaScrollContainer();
+      logWiza('LOAD_BUTTON_SEARCH', {
+        selectedSize: size,
+        candidateCount: getWizaLoadButtons(size).length,
+        scroll: getWizaScrollMetrics(container),
+        windowScrollY: Math.round(window.scrollY || 0),
+        scrollAttempt: scrollAttempts + 1
+      });
+
+      if (container && container.scrollHeight > container.clientHeight + 1) {
+        container.scrollTop = container.scrollHeight;
+        container.dispatchEvent(new Event('scroll', { bubbles: true }));
+      }
+      window.scrollBy?.({ top: Math.max(300, Math.round(window.innerHeight * 0.75)), behavior: 'instant' });
+      scrollAttempts += 1;
+      await delay(120);
+    }
+  }
+  return null;
+}
+
+async function waitForWizaMenuOption(size, timeoutMs = 3000, intervalMs = 80) {
+  const start = Date.now();
+  while (isScrapingActive && Date.now() - start < timeoutMs) {
+    const option = getWizaMenuOption(size);
+    if (option) {
+      return option;
+    }
+    await delay(intervalMs);
+  }
+  return null;
+}
+
+function getWizaDisplayedCount() {
+  const text = normalizeApolloText(document.body?.textContent || '');
+  const match = text.match(/Viewing\s+(\d[\d,]*)\s+of\s+(\d[\d,]*)\s+contacts?/i);
+  if (!match) {
+    return null;
+  }
+  return Number.parseInt(match[1].replace(/,/g, ''), 10) || null;
+}
+
+function hasWizaExplicitNoMoreState() {
+  const text = normalizeApolloText(document.body?.textContent || '');
+  return /(?:no\s+more|all)\s+(?:contacts?|results?|leads?)|you(?:'|’)?ve\s+reached\s+the\s+end/i.test(text);
+}
+
+function getWizaResultsState() {
+  const rows = getWizaRows().filter(isRowMeaningfullyLoaded);
+  return {
+    rowCount: rows.length,
+    displayedCount: getWizaDisplayedCount(),
+    signature: rows.map(getRowTextSignature).join('||')
+  };
+}
+
+async function waitForWizaRowsToStabilize(maxWaitMs = 15000, intervalMs = 120) {
+  const start = Date.now();
+  let lastSignature = '';
+  let stableSamples = 0;
+  let lastState = getWizaResultsState();
+  while (isScrapingActive && Date.now() - start < maxWaitMs) {
+    const state = getWizaResultsState();
+    lastState = state;
+    if (state.rowCount > 0 && state.signature && state.signature === lastSignature) {
+      stableSamples += 1;
+      if (stableSamples >= 2) {
+        return { ready: true, state };
+      }
+    } else {
+      stableSamples = 0;
+      lastSignature = state.signature;
+    }
+    await delay(intervalMs);
+  }
+  return { ready: false, state: lastState };
+}
+
+async function chooseWizaLoadSize(size) {
+  const normalizedSize = WIZA_LOAD_SIZE_OPTIONS.includes(Number(size)) ? Number(size) : 100;
+  const currentButton = await revealWizaLoadButton(null);
+  if (!currentButton || isButtonDisabled(currentButton)) {
+    return null;
+  }
+
+  if (!getWizaElementMetrics(currentButton)?.inViewport) {
+    currentButton.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+    await delay(100);
+  }
+
+  const expectedLabel = globalThis.WizaScraperHelpers?.getLoadButtonLabel?.(normalizedSize)
+    || `Load ${normalizedSize} More`;
+  const currentLabel = normalizeApolloText(currentButton.textContent);
+  const currentCount = globalThis.WizaScraperHelpers?.parseLoadButtonCount?.(currentLabel)
+    || Number.parseInt(currentLabel.match(/^Load\s+(\d+)\s+More$/i)?.[1] || '', 10);
+  const isRuntimeRemainder = Number.isInteger(currentCount)
+    && currentCount > 0
+    && !WIZA_LOAD_SIZE_OPTIONS.includes(currentCount);
+  if (currentLabel === expectedLabel || isRuntimeRemainder) {
+    return currentButton;
+  }
+
+  const dropdown = getWizaDropdownButton(currentButton);
+  if (!dropdown) {
+    logWiza('LOAD_SIZE_SELECTION_FAILED', {
+      selectedSize: normalizedSize,
+      reason: 'dropdown-not-found',
+      currentLabel: normalizeApolloText(currentButton.textContent)
+    }, 'warn');
+    return null;
+  }
+  if (!isElementVisible(dropdown)) {
+    dropdown.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+    await delay(100);
+  }
+  dropdown.click();
+  const option = await waitForWizaMenuOption(normalizedSize);
+  if (!option) {
+    logWiza('LOAD_SIZE_SELECTION_FAILED', {
+      selectedSize: normalizedSize,
+      reason: 'menu-option-not-found'
+    }, 'warn');
+    return null;
+  }
+  option.click();
+  const selectedButton = await revealWizaLoadButton(null, 3000);
+  logWiza('LOAD_SIZE_SELECTED', {
+    selectedSize: normalizedSize,
+    label: selectedButton ? normalizeApolloText(selectedButton.textContent) : null
+  });
+  return selectedButton;
+}
+
+async function clickWizaLoadMore(size) {
+  const button = await chooseWizaLoadSize(size);
+  const currentCandidate = button || getWizaLoadButton();
+  if (!button || isButtonDisabled(button)) {
+    const candidates = Array.from(document.querySelectorAll('button'))
+      .map(candidate => normalizeApolloText(candidate.textContent))
+      .filter(text => globalThis.WizaScraperHelpers?.isLoadButtonLabel?.(text)
+        || /^Load\s+\d+\s+More$/i.test(text));
+    return {
+      clicked: false,
+      reason: currentCandidate && isButtonDisabled(currentCandidate)
+        ? 'load-button-disabled'
+        : !button
+        ? (getWizaLoadButtons().length
+          ? 'load-button-not-ready'
+          : hasWizaExplicitNoMoreState() ? 'no-more-results' : 'load-button-not-found')
+        : 'load-button-disabled',
+      candidates
+    };
+  }
+  const before = getWizaResultsState();
+  logWiza('LOAD_CLICK', {
+    selectedSize: size,
+    label: normalizeApolloText(button.textContent),
+    renderedRowsBefore: before.rowCount,
+    displayedCountBefore: before.displayedCount,
+    metrics: getWizaElementMetrics(button)
+  });
+  button.click();
+  return { clicked: true };
+}
+
+async function collectWizaRows(maxWaitMs = 30000) {
+  const entries = new Map();
+  const scrollContainer = getWizaScrollContainer();
+  const start = Date.now();
+  let lastEntrySignature = '';
+  let stableBottomSamples = 0;
+  let stagnantScrollSamples = 0;
+
+  logWiza('SCROLL_BEFORE', {
+    purpose: 'collect-rendered-rows',
+    containerFound: Boolean(scrollContainer),
+    scroll: getWizaScrollMetrics(scrollContainer)
+  });
+
+  const collectRenderedRows = () => {
+    getWizaRows()
+      .filter(isRowMeaningfullyLoaded)
+      .forEach(row => {
+        const rowIndex = row.getAttribute('data-p-index') || row.getAttribute('data-index');
+        const rowId = generateRowId(row);
+        const entryKey = rowIndex !== null && rowIndex !== '' ? `index:${rowIndex}` : `row:${rowId}`;
+        if (!entries.has(entryKey)) {
+          entries.set(entryKey, {
+            data: getWizaRowBasicData(row),
+            rowId
+          });
+        }
+      });
+  };
+
+  while (isScrapingActive && Date.now() - start < maxWaitMs) {
+    collectRenderedRows();
+    if (!scrollContainer || scrollContainer.scrollHeight <= scrollContainer.clientHeight + 1) {
+      break;
+    }
+
+    const maxScrollTop = Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight);
+    const currentScrollTop = scrollContainer.scrollTop;
+    const entrySignature = Array.from(entries.keys()).join('|');
+    const atBottom = currentScrollTop >= maxScrollTop - 1;
+
+    if (atBottom) {
+      if (entrySignature === lastEntrySignature) {
+        stableBottomSamples += 1;
+      } else {
+        stableBottomSamples = 0;
+      }
+      lastEntrySignature = entrySignature;
+      if (stableBottomSamples >= 3) {
+        break;
+      }
+      await delay(160);
+      continue;
+    }
+
+    const step = Math.max(scrollContainer.clientHeight * 0.7, 240);
+    const nextScrollTop = Math.min(maxScrollTop, currentScrollTop + step);
+    if (nextScrollTop <= currentScrollTop) {
+      stagnantScrollSamples += 1;
+      if (stagnantScrollSamples >= 3) {
+        break;
+      }
+      await delay(160);
+      continue;
+    }
+
+    stagnantScrollSamples = 0;
+    scrollContainer.scrollTop = nextScrollTop;
+    scrollContainer.dispatchEvent(new Event('scroll', { bubbles: true }));
+    logWiza('SCROLL_STEP', {
+      purpose: 'collect-rendered-rows',
+      from: Math.round(currentScrollTop),
+      to: Math.round(nextScrollTop),
+      scroll: getWizaScrollMetrics(scrollContainer),
+      collectedRows: entries.size
+    });
+    await delay(180);
+  }
+
+  logWiza('SCROLL_AFTER', {
+    purpose: 'collect-rendered-rows',
+    collectedRows: entries.size,
+    scroll: getWizaScrollMetrics(scrollContainer)
+  });
+  return Array.from(entries.values());
+}
+
+async function waitForWizaLoadResult(previousState, timeoutMs = 20000, intervalMs = 120) {
+  const start = Date.now();
+  let lastSignature = '';
+  let stableSamples = 0;
+  while (isScrapingActive && Date.now() - start < timeoutMs) {
+    const state = getWizaResultsState();
+    const countIncreased = state.displayedCount !== null
+      && previousState.displayedCount !== null
+      && state.displayedCount > previousState.displayedCount;
+    const signatureChanged = Boolean(state.signature && state.signature !== previousState.signature);
+    if (countIncreased || signatureChanged) {
+      if (state.signature === lastSignature) {
+        stableSamples += 1;
+        if (stableSamples >= 2) {
+          logWiza('LOAD_SUCCESS', {
+            previousRows: previousState.rowCount,
+            currentRows: state.rowCount,
+            addedRows: Math.max(0, state.rowCount - previousState.rowCount),
+            previousDisplayedCount: previousState.displayedCount,
+            currentDisplayedCount: state.displayedCount
+          });
+          return { ready: true, state };
+        }
+      } else {
+        stableSamples = 0;
+        lastSignature = state.signature;
+      }
+    }
+    await delay(intervalMs);
+  }
+  const state = getWizaResultsState();
+  logWiza('LOAD_WAIT_TIMEOUT', {
+    previousRows: previousState.rowCount,
+    currentRows: state.rowCount,
+    previousDisplayedCount: previousState.displayedCount,
+    currentDisplayedCount: state.displayedCount,
+    timeoutMs
+  }, 'warn');
+  return { ready: false, state };
+}
+
+async function emitWizaRows(entries) {
+  const pageBatch = [];
+  const realtimeBatch = [];
+  for (const entry of entries) {
+    if (!isScrapingActive || scrapedRowIds.has(entry.rowId)) {
+      continue;
+    }
+    scrapedRowIds.add(entry.rowId);
+    pageBatch.push(entry.data);
+    totalRowsScraped += 1;
+    realtimeBatch.push({
+      __row_id: entry.rowId,
+      __cid: currentCid,
+      ...mapRowKeysForRealtime(entry.data),
+      __source_site: 'wiza',
+      __wiza_load_size: wizaLoadSize
+    });
+  }
+
+  if (pageBatch.length) {
+    try {
+      await chrome.runtime.sendMessage({ type: 'scrapedDataBatch', data: pageBatch });
+      console.log(`[WIZA] Sent batch of ${pageBatch.length} rows`);
+    } catch (error) {
+      console.warn('[WIZA] Failed to send scraped batch:', error);
+    }
+  }
+  if (scrapeMode === 'realtime' && realtimeBatch.length) {
+    dispatchRealtimeBatch(currentCid, realtimeBatch);
+  }
+  return pageBatch.length;
+}
+
+async function startWizaScraping() {
+  wizaSessionId = `wiza-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  logWiza('START', {
+    selectedSize: wizaLoadSize,
+    mode: scrapeMode,
+    cid: currentCid || null
+  });
+  isScrapeLoopRunning = true;
+  startSecurityChallengeObserver();
+
+  try {
+    const initialReady = await waitForWizaRowsToStabilize();
+    if (!initialReady.ready) {
+      scrapeStopReason = 'wiza-initial-rows-timeout';
+      logWiza('STOP', {
+        reason: scrapeStopReason,
+        renderedRows: initialReady.state?.rowCount || 0,
+        displayedCount: initialReady.state?.displayedCount || null
+      }, 'warn');
+      isScrapingActive = false;
+      return;
+    }
+
+    let previousState = initialReady.state;
+    const initialEntries = await collectWizaRows();
+    logWiza('INITIAL_ROWS_READY', {
+      renderedRows: previousState.rowCount,
+      collectedRows: initialEntries.length,
+      displayedCount: previousState.displayedCount
+    });
+    await emitWizaRows(initialEntries);
+
+    let loadAttempts = 0;
+    while (isScrapingActive) {
+      const load = await clickWizaLoadMore(wizaLoadSize);
+      if (!load.clicked) {
+        scrapeStopReason = load.reason === 'load-button-disabled'
+          ? 'wiza-load-button-disabled'
+          : load.reason === 'no-more-results'
+            ? 'wiza-no-more-results'
+            : `wiza-${load.reason}`;
+        logWiza('STOP', {
+          reason: scrapeStopReason,
+          detail: load.reason,
+          selectedSize: wizaLoadSize,
+          renderedRows: previousState.rowCount,
+          totalRowsScraped,
+          candidates: load.candidates || []
+        }, scrapeStopReason === 'wiza-no-more-results' || scrapeStopReason === 'wiza-load-button-disabled' ? 'log' : 'warn');
+        isScrapingActive = false;
+        break;
+      }
+
+      const result = await waitForWizaLoadResult(previousState);
+      logWiza('LOAD_WAIT', {
+        ready: result.ready,
+        previousRows: previousState.rowCount,
+        currentRows: result.state.rowCount,
+        previousDisplayedCount: previousState.displayedCount,
+        currentDisplayedCount: result.state.displayedCount,
+        selectedSize: wizaLoadSize
+      });
+      if (!result.ready) {
+        if (!isScrapingActive) {
+          break;
+        }
+        loadAttempts += 1;
+        if (loadAttempts < 3) {
+          logWiza('LOAD_RETRY', {
+            attempt: loadAttempts,
+            previousRows: previousState.rowCount,
+            currentRows: result.state.rowCount,
+            selectedSize: wizaLoadSize
+          }, 'warn');
+          continue;
+        }
+        scrapeStopReason = 'wiza-load-timeout';
+        logWiza('STOP', {
+          reason: scrapeStopReason,
+          attempts: loadAttempts,
+          renderedRows: result.state.rowCount,
+          totalRowsScraped
+        }, 'warn');
+        isScrapingActive = false;
+        break;
+      }
+
+      loadAttempts = 0;
+
+      const loadedRows = await collectWizaRows();
+      const emittedCount = await emitWizaRows(loadedRows);
+      if (!emittedCount && result.state.displayedCount <= (previousState.displayedCount || 0)) {
+        scrapeStopReason = 'wiza-no-new-rows';
+        logWiza('STOP', {
+          reason: scrapeStopReason,
+          renderedRows: result.state.rowCount,
+          totalRowsScraped
+        }, 'warn');
+        isScrapingActive = false;
+        break;
+      }
+      previousState = getWizaResultsState();
+    }
+  } catch (error) {
+    console.error('[WIZA] Error during scraping:', error);
+    scrapeStopReason = 'wiza-scrape-error';
+    logWiza('STOP', { reason: scrapeStopReason, error: error?.message || String(error) }, 'error');
+    isScrapingActive = false;
+  } finally {
+    isScrapeLoopRunning = false;
+    if (!isScrapingActive) {
+      cleanupMemory();
+      logWiza('COMPLETE', { reason: scrapeStopReason, totalRowsScraped });
+      console.log(`[WIZA] Scraping stopped (${scrapeStopReason}), memory cleaned`);
+    }
+  }
+}
+
+function getSeamlessExpectedPageRowCount() {
+  const renderedText = normalizeSeamlessText(document.body?.textContent || '');
+  const rangeMatch = renderedText.match(/Showing\s+(\d+)\s*-\s*(\d+)\s+of\s+(\d+)/i);
+  if (!rangeMatch) {
+    return null;
+  }
+  const start = parseInt(rangeMatch[1], 10);
+  const end = parseInt(rangeMatch[2], 10);
+  if (Number.isNaN(start) || Number.isNaN(end) || end < start) {
+    return null;
+  }
+  return end - start + 1;
+}
+
+async function collectSeamlessPageEntries(maxWaitMs = 12000) {
+  const expectedCount = getSeamlessExpectedPageRowCount();
+  const scrollContainer = document.querySelector(SEAMLESS_SCROLL_CONTAINER_SELECTOR);
+  const entries = new Map();
+  const startTime = Date.now();
+  const originalScrollTop = scrollContainer?.scrollTop || 0;
+  let stagnantScrollSamples = 0;
+  let lastEntrySignature = '';
+  let stableSamplesAtBottom = 0;
+  let reachedStableEnd = false;
+
+  const collectRenderedRows = () => {
+    getSeamlessRows()
+      .filter(isRowMeaningfullyLoaded)
+      .forEach(row => {
+        const rowIndex = row.getAttribute('data-index');
+        const rowId = generateRowId(row);
+        const entryKey = rowIndex !== null ? `index:${rowIndex}` : `row:${rowId}`;
+        if (!entries.has(entryKey)) {
+          entries.set(entryKey, {
+            data: getSeamlessRowBasicData(row),
+            rowId
+          });
+        }
+      });
+  };
+
+  try {
+    while (Date.now() - startTime < maxWaitMs) {
+      collectRenderedRows();
+
+      if (!scrollContainer || scrollContainer.scrollHeight <= scrollContainer.clientHeight + 1) {
+        reachedStableEnd = true;
+        break;
+      }
+
+      const maxScrollTop = Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight);
+      const currentScrollTop = scrollContainer.scrollTop;
+      const entrySignature = Array.from(entries.keys()).sort().join('|');
+      const atBottom = currentScrollTop >= maxScrollTop - 1;
+
+      if (entrySignature === lastEntrySignature && atBottom) {
+        stableSamplesAtBottom += 1;
+      } else if (entrySignature !== lastEntrySignature) {
+        stableSamplesAtBottom = 0;
+      }
+      lastEntrySignature = entrySignature;
+
+      // Virtualized rows can mount asynchronously after the scroll position reaches
+      // the bottom. Keep sampling the bottom render before declaring the page incomplete.
+      if (atBottom) {
+        if (stableSamplesAtBottom >= 4) {
+          reachedStableEnd = true;
+          break;
+        }
+        await delay(180);
+        continue;
+      }
+
+      const step = Math.max(scrollContainer.clientHeight * 0.6, 180);
+      const nextScrollTop = Math.min(maxScrollTop, currentScrollTop + step);
+      if (nextScrollTop <= currentScrollTop) {
+        stagnantScrollSamples += 1;
+        if (stagnantScrollSamples >= 3) {
+          break;
+        }
+        await delay(180);
+        continue;
+      }
+
+      stagnantScrollSamples = 0;
+      scrollContainer.scrollTop = nextScrollTop;
+      scrollContainer.dispatchEvent(new Event('scroll', { bubbles: true }));
+      await delay(180);
+    }
+  } finally {
+    if (scrollContainer && scrollContainer.scrollTop !== originalScrollTop) {
+      scrollContainer.scrollTop = originalScrollTop;
+      scrollContainer.dispatchEvent(new Event('scroll', { bubbles: true }));
+    }
+  }
+
+  // Seamless's "Showing X - Y" range is a display window, not a reliable
+  // count of selectable contacts. A page can display 50 while Select All
+  // reports 49. Completion is therefore based on reaching a stable end of
+  // the virtualized table, not on matching the displayed range.
+  const complete = reachedStableEnd && entries.size > 0;
+  return {
+    entries: Array.from(entries.values()),
+    expectedCount,
+    complete,
+    reachedStableEnd
+  };
+}
+
 // Wait for a specific row to finish rendering its content/links
 async function waitForRowReady(row, maxWaitMs = 5000) {
   const start = Date.now();
@@ -1287,7 +2332,7 @@ async function waitForRowReady(row, maxWaitMs = 5000) {
   while (Date.now() - start < maxWaitMs) {
     const text = getRowTextSignature(row);
     const rowReady = isRowMeaningfullyLoaded(row);
-    const linksPresent = row.querySelectorAll(`${APOLLO_CELL_SELECTOR} a[href]`).length > 0;
+    const linksPresent = getActiveRowCells(row).some(cell => cell.querySelector('a[href]'));
     if (rowReady && text === last) {
       stable += 1;
       if (stable >= 2) return true;
@@ -1395,15 +2440,67 @@ async function waitForNextPageReady(previousState, expectedPage, timeoutMs = 300
   return { ready: false, state: lastState };
 }
 
-async function waitForNextPageButton(timeoutMs = 2000, intervalMs = 100) {
+async function waitForNextPageButton(timeoutMs = isSeamlessScrape() ? 5000 : 2000, intervalMs = 100) {
   const start = Date.now();
+  const seamless = isSeamlessScrape();
+  const selector = seamless
+    ? `${SEAMLESS_NEXT_BUTTON_SELECTOR} or ${SEAMLESS_PAGINATION_BUTTON_SELECTOR} with text=Next`
+    : 'button[aria-label="Next"]';
+  let lastProbeSignature = '';
+
+  console.log(`[PAGINATION] Waiting for ${seamless ? 'Seamless' : 'Apollo'} Next button: selector=${selector}, timeoutMs=${timeoutMs}`);
+
   while (Date.now() - start < timeoutMs) {
-    const button = document.querySelector('button[aria-label="Next"]');
-    if (button && getApolloTableBusyState() !== true) {
+    const buttons = seamless
+      ? getSeamlessNextButtons()
+      : Array.from(document.querySelectorAll(selector));
+    const button = buttons[0] || null;
+    const tableBusy = getActiveTableBusyState();
+    const nativeDisabled = button ? Boolean(button.disabled) : null;
+    const ariaDisabled = button?.getAttribute('aria-disabled') ?? null;
+    const disabled = button ? isButtonDisabled(button) : null;
+    const probeSignature = [
+      buttons.length,
+      nativeDisabled,
+      ariaDisabled,
+      disabled,
+      tableBusy,
+      button?.textContent?.trim() || '',
+      seamless ? Array.from(document.querySelectorAll('button'))
+        .filter(candidate => normalizeSeamlessText(candidate.textContent).toLowerCase().includes('next'))
+        .map(candidate => `${candidate.textContent.trim()}::${candidate.className}`)
+        .join(',') : ''
+    ].join('|');
+
+    if (probeSignature !== lastProbeSignature) {
+      lastProbeSignature = probeSignature;
+      const nextLikeButtons = seamless
+        ? Array.from(document.querySelectorAll('button'))
+          .filter(candidate => normalizeSeamlessText(candidate.textContent).toLowerCase().includes('next'))
+          .map(candidate => `{text="${candidate.textContent.trim()}",class="${candidate.className}"}`)
+          .join(',') || 'none'
+        : 'n/a';
+      console.log(`[PAGINATION] Next button probe: found=${Boolean(button)}, count=${buttons.length}, disabled=${disabled}, nativeDisabled=${nativeDisabled}, ariaDisabled=${ariaDisabled}, tableBusy=${tableBusy}, text="${button?.textContent?.trim() || ''}", nextLikeButtons=${nextLikeButtons}`);
+    }
+
+    if (button && tableBusy !== true && !disabled) {
+      console.log(`[PAGINATION] Next button ready after ${formatElapsedTime(getNowMs() - start)}: selector=${selector}`);
       return button;
     }
     await delay(intervalMs);
   }
+
+  const finalButtons = seamless
+    ? getSeamlessNextButtons()
+    : Array.from(document.querySelectorAll(selector));
+  const finalButton = finalButtons[0] || null;
+  const finalNextLikeButtons = seamless
+    ? Array.from(document.querySelectorAll('button'))
+      .filter(candidate => normalizeSeamlessText(candidate.textContent).toLowerCase().includes('next'))
+      .map(candidate => `{text="${candidate.textContent.trim()}",class="${candidate.className}"}`)
+      .join(',') || 'none'
+    : 'n/a';
+  console.warn(`[PAGINATION] Next button wait timed out after ${formatElapsedTime(getNowMs() - start)}: selector=${selector}, found=${Boolean(finalButton)}, count=${finalButtons.length}, disabled=${finalButton ? isButtonDisabled(finalButton) : null}, nativeDisabled=${finalButton ? Boolean(finalButton.disabled) : null}, ariaDisabled=${finalButton?.getAttribute('aria-disabled') ?? null}, tableBusy=${getActiveTableBusyState()}, nextLikeButtons=${finalNextLikeButtons}`);
   return null;
 }
 
@@ -1449,6 +2546,15 @@ async function runStopAndExclude() {
     return;
   }
 
+  if (isSeamlessScrape() || isSeamlessSearchPage()) {
+    console.log('Skipping exclude processing because the active site is Seamless.');
+    stopAndExcludeRequested = false;
+    if (!isScrapingActive) {
+      cleanupMemory();
+    }
+    return false;
+  }
+
   stopAndExcludeInFlight = true;
   try {
     const success = await processExcludes();
@@ -1471,12 +2577,16 @@ async function runStopAndExclude() {
 }
 
 async function startScraping() {
+  if (isWizaScrape()) {
+    return startWizaScraping();
+  }
   console.log(`Starting scraping iteration ${scrapeIteration}...`);
   isScrapeLoopRunning = true;
   startSecurityChallengeObserver();
+  const seamless = isSeamlessScrape();
   
   try {
-    while (isScrapingActive && currentPage <= maxPages) {
+    while (isScrapingActive && (seamless || currentPage <= maxPages)) {
       // Halt if Apollo presents an Access Denied modal/content
       if (isAccessDeniedPresent()) {
         const msg = 'Access Denied detected on page. Scraping has been stopped to prevent further actions. Please resolve the block before retrying.';
@@ -1496,7 +2606,7 @@ async function startScraping() {
       if (domPage !== null) {
         currentPage = domPage;
       }
-      console.log(`[PAGE] Pagination page=${domPage === null ? 'unknown' : domPage}, currentPage=${currentPage}, maxPages=${maxPages}`);
+      console.log(`[PAGE] Pagination page=${domPage === null ? 'unknown' : domPage}, currentPage=${currentPage}, pageLimit=${seamless ? 'unlimited' : maxPages}`);
       const pageTimingPage = currentPage;
       const pageTimingStart = getNowMs();
 
@@ -1509,11 +2619,22 @@ async function startScraping() {
         isScrapingActive = false;
         break;
       }
-      const rows = getApolloRows().filter(isRowMeaningfullyLoaded);
+      const seamlessPage = seamless ? await collectSeamlessPageEntries() : null;
+      if (seamlessPage && !seamlessPage.complete) {
+        const msg = `Seamless page ${currentPage} could not be fully scanned: collected ${seamlessPage.entries.length} rows before the table reached a stable end. Scraping stopped without emitting partial page data.`;
+        console.warn(msg);
+        scrapeStopReason = 'seamless-page-incomplete';
+        isScrapingActive = false;
+        try { await chrome.runtime.sendMessage({ type: 'error', message: msg }); } catch (e) {}
+        break;
+      }
+      const rows = seamless
+        ? seamlessPage.entries
+        : getActiveRows().filter(isRowMeaningfullyLoaded);
       console.log(`Processing page ${currentPage}, found ${rows.length} rows. Total scraped so far: ${totalRowsScraped}`);
 
       if (!rows.length) {
-        console.warn('No Apollo rows detected; stopping instead of paginating an invalid or unloaded table.');
+        console.warn(`No ${seamless ? 'Seamless' : 'Apollo'} rows detected; stopping instead of paginating an invalid or unloaded table.`);
         scrapeStopReason = 'no-rows';
         isScrapingActive = false;
         break;
@@ -1522,17 +2643,21 @@ async function startScraping() {
       // Process all rows in current page immediately
       const pageBatch = [];
       const realtimeBatch = [];
+      let autoExcludeTriggered = false;
+      let autoExcludeCompanyKey = '';
       const keywordTiming = {
         elapsedMs: 0,
         cacheHits: 0,
         popovers: 0,
         popoverTimeouts: 0
       };
-      for (const row of rows) {
+      for (const rowEntry of rows) {
         if (!isScrapingActive) {
           console.log('Scraping stopped by user');
           return;
         }
+
+        const row = seamless ? null : rowEntry;
 
         // Row limit check removed - scraping will continue without limit
         /* 
@@ -1556,18 +2681,28 @@ async function startScraping() {
           await waitForRowReady(row, 1200);
         }
         
-        const basicData = getRowBasicData(row);
-        const keywordResult = await enrichCompanyKeywords(row, basicData);
-        keywordTiming.elapsedMs += keywordResult?.elapsedMs || 0;
-        keywordTiming.cacheHits += keywordResult?.cacheHit ? 1 : 0;
-        keywordTiming.popovers += keywordResult?.popoverAttempted ? 1 : 0;
-        keywordTiming.popoverTimeouts += keywordResult?.popoverAttempted && !keywordResult?.popoverResolved ? 1 : 0;
-        const rowId = generateRowId(row);
+        const basicData = seamless ? rowEntry.data : getRowBasicData(row);
+        const rowId = seamless ? rowEntry.rowId : generateRowId(row);
+        if (!seamless) {
+          const keywordResult = await enrichCompanyKeywords(row, basicData);
+          keywordTiming.elapsedMs += keywordResult?.elapsedMs || 0;
+          keywordTiming.cacheHits += keywordResult?.cacheHit ? 1 : 0;
+          keywordTiming.popovers += keywordResult?.popoverAttempted ? 1 : 0;
+          keywordTiming.popoverTimeouts += keywordResult?.popoverAttempted && !keywordResult?.popoverResolved ? 1 : 0;
+        }
         
         // Check if this row is already in the cache
         if (!scrapedRowIds.has(rowId)) {
           scrapedRowIds.add(rowId);
-          collectWebsitesForExcludes(basicData);
+          if (!seamless) {
+            collectWebsitesForExcludes(basicData);
+            const companyLead = countLeadForCompany(basicData);
+            collectCompanyWebsiteForExcludes(basicData, companyLead.companyKey);
+            if (autoExcludeEnabled && companyLead.count >= autoExcludeLimit) {
+              autoExcludeTriggered = true;
+              autoExcludeCompanyKey = companyLead.companyKey;
+            }
+          }
           pageBatch.push(basicData);
           totalRowsScraped++; // Increment total row counter
           const realtimeRow = {
@@ -1578,6 +2713,11 @@ async function startScraping() {
           realtimeBatch.push(realtimeRow);
           if (totalRowsScraped % 100 === 0) {
             console.log(`Total rows scraped: ${totalRowsScraped}`);
+          }
+
+          if (autoExcludeTriggered) {
+            console.log(`Company ${autoExcludeCompanyKey} reached the automatic limit of ${autoExcludeLimit} leads.`);
+            break;
           }
         }
       }
@@ -1599,9 +2739,26 @@ async function startScraping() {
       }
 
       console.log(`[TIMING] Page ${pageTimingPage} processed in ${formatElapsedTime(getNowMs() - pageTimingStart)} (${rows.length} rows scanned, ${pageBatch.length} new rows, stable=${pageStable ? 'yes' : 'no'}, mode=${scrapeMode}, keywords=${formatElapsedTime(keywordTiming.elapsedMs)}, popovers=${keywordTiming.popovers}, keyword-timeouts=${keywordTiming.popoverTimeouts}, keyword-cache-hits=${keywordTiming.cacheHits})`);
+
+      if (autoExcludeTriggered) {
+        console.log(`Automatically stopping and excluding after ${autoExcludeLimit} leads for ${autoExcludeCompanyKey}.`);
+        const excludeSuccess = await processExcludes(autoExcludeCompanyKey);
+
+        if (!excludeSuccess) {
+          console.warn('Automatic exclude process failed; stopping scraping so the lead limit is not exceeded repeatedly.');
+          scrapeStopReason = 'auto-exclude-failed';
+          isScrapingActive = false;
+          break;
+        }
+
+        scrapeIteration++;
+        currentPage = 1;
+        console.log(`Automatic exclusion completed; resuming scraping at iteration ${scrapeIteration}.`);
+        continue;
+      }
       
       // Check if we've reached the last page (based on DOM page monitoring)
-      if (currentPage >= maxPages) {
+      if (!seamless && currentPage >= maxPages) {
         console.log('Reached last page, processing excludes...');
         const excludeSuccess = await processExcludes();
 
@@ -1630,16 +2787,17 @@ async function startScraping() {
       }
       
       // Only move to next page if we're not on the last page and scraping is still active
-      if (currentPage < maxPages && isScrapingActive) {
+      if ((seamless || currentPage < maxPages) && isScrapingActive) {
         console.log('Moving to next page...');
         const previousState = getResultsState();
         const navigationStart = getNowMs();
         const nextButton = await waitForNextPageButton();
         
         if (nextButton && !isButtonDisabled(nextButton)) {
-          console.log('Found next button, clicking...');
+          console.log(`[PAGINATION] Clicking enabled Next button: currentPage=${currentPage}, href=${window.location.href}`);
           nextButton.click();
           currentPage++;
+          console.log(`[PAGINATION] Next click dispatched: expectedPage=${currentPage}, href=${window.location.href}`);
 
           const expectedPage = currentPage;
           const pageLoad = await waitForNextPageReady(previousState, expectedPage);
@@ -1652,7 +2810,7 @@ async function startScraping() {
           }
           console.log(`[TIMING] Pagination ${previousState.page ?? currentPage - 1}→${pageLoad.state.page ?? currentPage} completed in ${formatElapsedTime(getNowMs() - navigationStart)} (ready=yes, busy=${pageLoad.state.tableBusy === true ? 'yes' : 'no'}, rows=${pageLoad.state.rowCount}, rows-changed=yes)`);
         } else {
-          console.log('Next button not found or disabled, stopping scraping');
+          console.warn(`[PAGINATION] Next button unavailable after readiness wait: currentPage=${currentPage}, pageLimit=${seamless ? 'unlimited' : maxPages}, href=${window.location.href}`);
           scrapeStopReason = 'next-button-unavailable';
           isScrapingActive = false;
           break;
@@ -1674,14 +2832,22 @@ async function startScraping() {
   }
 }
 
-async function processExcludes() {
+async function processExcludes(companyKey = '') {
   console.log('Processing excludes...');
   
   try {
     // Get all website URLs from scraped data
-    const uniqueWebsites = Array.from(collectedWebsites);
+    const companyWebsites = companyKey ? companyWebsitesByCompany.get(companyKey) : null;
+    const uniqueWebsites = companyWebsites
+      ? Array.from(companyWebsites)
+      : Array.from(collectedWebsites);
+
+    if (companyKey && !uniqueWebsites.length) {
+      console.error(`No website was found for company ${companyKey}; automatic exclusion cannot continue safely.`);
+      return false;
+    }
     
-    console.log(`Processing ${uniqueWebsites.length} unique websites for exclusion`);
+    console.log(`Processing ${uniqueWebsites.length} unique websites for exclusion${companyKey ? ` for ${companyKey}` : ''}`);
     
     // Apollo's generated classes change; identify the field by its semantic label.
     const excludeTextArea = findExcludeTextArea();
@@ -1785,6 +2951,9 @@ function cleanupMemory(options = {}) {
     scrapeMode = 'realtime';
     currentCid = '';
     totalRowsScraped = 0; // Reset row count when not preserving session state
+    companyLeadCounts = new Map();
+    companyWebsitesByCompany = new Map();
+    activeScrapeSite = 'apollo';
   }
   realtimeErrorNotified = false;
   stopSecurityChallengeObserver();
