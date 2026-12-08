@@ -10,6 +10,24 @@ vm.runInNewContext(helperSource, context, { filename: 'wiza-helpers.js' });
 const helpers = context.WizaScraperHelpers;
 
 assert.deepEqual(Array.from(helpers.LOAD_SIZES), [25, 50, 75, 100]);
+assert.equal(helpers.COMPANY_BATCH_SIZE, 1000);
+assert.deepEqual(Array.from(helpers.normalizeCompanyList('  acme.com\n\n Example Inc. \r\n')), [
+  'acme.com',
+  'Example Inc.'
+]);
+assert.deepEqual(Array.from(helpers.splitCompanyList('one\ntwo\nthree', 2)).map(batch => Array.from(batch)), [
+  ['one', 'two'],
+  ['three']
+]);
+const exactlyOneThousand = Array.from({ length: 1000 }, (_, index) => `company-${index + 1}`).join('\n');
+assert.equal(helpers.splitCompanyList(exactlyOneThousand).length, 1);
+const oneThousandAndOne = `${exactlyOneThousand}\ncompany-1001`;
+assert.deepEqual(Array.from(helpers.splitCompanyList(oneThousandAndOne), batch => batch.length), [1000, 1]);
+assert.deepEqual(Array.from(helpers.splitCompanyList([' first ', '', 'second '], 2)).map(batch => Array.from(batch)), [['first', 'second']]);
+assert.equal(helpers.getWizaCompanySelectionAction('', false), 'already-clear');
+assert.equal(helpers.getWizaCompanySelectionAction(null, false), 'already-clear');
+assert.equal(helpers.getWizaCompanySelectionAction('Acme', true), 'clear');
+assert.equal(helpers.getWizaCompanySelectionAction('Acme', false), 'wait-for-clear');
 for (const size of helpers.LOAD_SIZES) {
   assert.equal(helpers.normalizeLoadSize(size), size);
   assert.equal(helpers.getLoadButtonLabel(size), `Load ${size} More`);

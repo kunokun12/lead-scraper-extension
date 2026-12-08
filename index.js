@@ -9,6 +9,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const saveCSVBtn = document.getElementById('saveCSVBtn');
     const clearTableBtn = document.getElementById('clearTableBtn');
     const cidInput = document.getElementById('cidInput');
+    const wizaCompanyListField = document.getElementById('wizaCompanyListField');
+    const wizaCompanyListInput = document.getElementById('wizaCompanyList');
     const resultsStatus = document.getElementById('resultsStatus');
     const themeToggle = document.getElementById('themeToggle');
     const activeTabLabel = document.getElementById('activeTabLabel');
@@ -447,6 +449,15 @@ document.addEventListener('DOMContentLoaded', () => {
                 ? 'Choose how many Wiza leads to load per batch.'
                 : 'Only used when the target tab is Wiza.';
         }
+        if (wizaCompanyListField) {
+            wizaCompanyListField.hidden = !wiza;
+        }
+        if (wizaCompanyListInput) {
+            wizaCompanyListInput.disabled = !wiza;
+            wizaCompanyListInput.title = wiza
+                ? 'Wiza accepts up to 1,000 companies per bulk search; the full list will be processed in batches.'
+                : 'Only used when the target tab is Wiza.';
+        }
     }
 
     function setTargetTab(tab) {
@@ -623,10 +634,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 mode: currentMode,
                 cid: currentCid,
                 autoExcludeEnabled: autoExcludeEnabledInput.checked,
-                autoExcludeLimit: normalizeAutoExcludeLimit(autoExcludeLimitInput.value)
+                autoExcludeLimit: normalizeAutoExcludeLimit(autoExcludeLimitInput.value),
+                wizaCompanyList: isWizaTab(tab) ? (wizaCompanyListInput?.value || '') : ''
             });
             if (startResponse?.ok === false) {
                 await restoreScrapeZoom();
+                if (startResponse.message) {
+                    alert(startResponse.message);
+                }
             }
         } catch (error) {
             await restoreScrapeZoom();

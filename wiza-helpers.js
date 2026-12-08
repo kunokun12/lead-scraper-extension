@@ -1,5 +1,6 @@
 (function attachWizaScraperHelpers(global) {
   const LOAD_SIZES = Object.freeze([25, 50, 75, 100]);
+  const COMPANY_BATCH_SIZE = 1000;
   const LINKEDIN_PROFILE_REGEX = /^https?:\/\/(?:[a-z]+\.)?linkedin\.com\/in\//i;
   const LINKEDIN_COMPANY_REGEX = /^https?:\/\/(?:[a-z]+\.)?linkedin\.com\/(?:company|school|showcase)\//i;
   const SOCIAL_HOSTS = new Set([
@@ -22,6 +23,97 @@
       .replace(/[\u200B-\u200D\uFEFF]/g, '')
       .replace(/\s+/g, ' ')
       .trim();
+  }
+
+  function normalizeCompanyList(rawList) {
+    return String(rawList || '')
+      .split(/\r?\n/)
+      .map(value => value.trim())
+      .filter(Boolean);
+  }
+
+  function splitCompanyList(rawList, batchSize = COMPANY_BATCH_SIZE) {
+    const normalizedBatchSize = Number.parseInt(batchSize, 10);
+    const size = Number.isInteger(normalizedBatchSize) && normalizedBatchSize > 0
+      ? normalizedBatchSize
+      : COMPANY_BATCH_SIZE;
+    const companies = Array.isArray(rawList)
+      ? rawList.map(value => String(value || '').trim()).filter(Boolean)
+      : normalizeCompanyList(rawList);
+    const batches = [];
+    for (let index = 0; index < companies.length; index += size) {
+      batches.push(companies.slice(index, index + size));
+    }
+    return batches;
+  }
+
+  function findWizaCompanySearchInput(root, isVisible = () => true) {
+    if (!root?.querySelectorAll) {
+      return null;
+    }
+    const candidates = Array.from(root.querySelectorAll('input'))
+      .filter(input => {
+        const marker = [
+          input.getAttribute?.('aria-placeholder'),
+          input.getAttribute?.('placeholder'),
+          input.getAttribute?.('aria-label')
+        ].filter(Boolean).join(' ');
+        return /search\s+by\s+name\s+or\s+domain/i.test(marker);
+      });
+    return candidates.find(isVisible) || candidates[0] || null;
+  }
+
+  function findWizaCompanyFilterScope(root, isVisible = () => true) {
+    const input = findWizaCompanySearchInput(root, isVisible);
+    const tags = input?.closest?.('[data-tags]');
+    if (!tags) {
+      return null;
+    }
+
+    // Wiza renders several multiselects with the same search placeholder.
+    // Resolve the nearest parent of this exact tags element so another
+    // filter's clear button or selected labels cannot leak into this scope.
+    const boundary = root.body || root.documentElement || null;
+    let node = tags.parentElement;
+    while (node && node !== boundary) {
+      if (node.querySelector?.('[data-tags]') === tags) {
+        return node;
+      }
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  function getWizaCompanySelectionSnapshot(root, isVisible = () => true) {
+    const scope = findWizaCompanyFilterScope(root, isVisible);
+    if (!scope) {
+      return null;
+    }
+    const tags = scope.querySelector('[data-tags]');
+    return normalizeText(tags?.textContent || '');
+  }
+
+  function findWizaClearCompanyButton(root, isVisible = () => true) {
+    const scope = findWizaCompanyFilterScope(root, isVisible);
+    if (!scope) {
+      return null;
+    }
+
+    const clearAll = Array.from(scope.querySelectorAll('button'))
+      .find(button => normalizeText(button.textContent).toLowerCase() === 'clear all');
+    if (clearAll && isVisible(clearAll)) {
+      return clearAll;
+    }
+
+    return Array.from(scope.querySelectorAll('[data-clear]'))
+      .find(element => isVisible(element)) || null;
+  }
+
+  function getWizaCompanySelectionAction(snapshot, clearControlAvailable = false) {
+    if (!normalizeText(snapshot)) {
+      return 'already-clear';
+    }
+    return clearControlAvailable ? 'clear' : 'wait-for-clear';
   }
 
   function normalizeUrl(rawUrl) {
@@ -118,8 +210,16 @@
 
   global.WizaScraperHelpers = Object.freeze({
     LOAD_SIZES,
+    COMPANY_BATCH_SIZE,
     normalizeLoadSize,
     normalizeText,
+    normalizeCompanyList,
+    splitCompanyList,
+    findWizaCompanySearchInput,
+    findWizaCompanyFilterScope,
+    getWizaCompanySelectionSnapshot,
+    findWizaClearCompanyButton,
+    getWizaCompanySelectionAction,
     normalizeUrl,
     classifyUrls,
     isWizaUrl,

@@ -35,6 +35,12 @@ let securityChallengeNotified = false;
 let activeScrapeSite = 'apollo';
 let wizaLoadSize = 100;
 let wizaSessionId = '';
+let wizaBatchRun = null;
+let wizaBatchNumber = 0;
+const WIZA_BATCH_WAIT_TIMEOUT_MS = Number(globalThis.__WIZA_BATCH_WAIT_TIMEOUT_MS) || 30000;
+const WIZA_BATCH_ACTION_TIMEOUT_MS = Number(globalThis.__WIZA_BATCH_ACTION_TIMEOUT_MS) || 10000;
+const WIZA_LOAD_BUTTON_WAIT_TIMEOUT_MS = Number(globalThis.__WIZA_LOAD_BUTTON_WAIT_TIMEOUT_MS) || 5000;
+const WIZA_BATCH_RETRY_LIMIT = 3;
 // Apollo's zp_* classes are generated and change between deployments. Use the
 // stable accessibility attributes exposed by the table instead.
 const APOLLO_ROW_SELECTOR = '[role="row"][aria-rowindex]';
@@ -660,6 +666,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
     case 'startScraping':
       activeScrapeSite = getCurrentScrapeSite();
+      const rawWizaCompanyList = typeof message.wizaCompanyList === 'string'
+        ? message.wizaCompanyList
+        : '';
+      const requestedWizaBatches = activeScrapeSite === 'wiza'
+        ? (globalThis.WizaScraperHelpers?.splitCompanyList?.(rawWizaCompanyList) || [])
+        : [];
 
       if (activeScrapeSite === 'wiza' && (isScrapingActive || isScrapeLoopRunning)) {
         logWiza('START_REJECTED', {
@@ -682,6 +694,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ ok: false, error: 'exclude-area-missing' });
           return false;
         }
+      }
+
+      if (activeScrapeSite === 'wiza' && rawWizaCompanyList.trim() && !requestedWizaBatches.length) {
+        const messageText = 'Please enter at least one non-empty Wiza company or domain per line.';
+        chrome.runtime.sendMessage({ type: 'error', message: messageText });
+        sendResponse({ ok: false, error: 'wiza-company-list-empty', message: messageText });
+        return false;
       }
 
       securityChallengeNotified = false;
@@ -729,6 +748,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       realtimeErrorNotified = false;
       totalRowsScraped = 0; // Reset total row count for new session
       scrapeStopReason = 'running';
+      wizaBatchRun = requestedWizaBatches.length
+        ? { batches: requestedWizaBatches, batchIndex: -1 }
+        : null;
+      wizaBatchNumber = 0;
+      wizaSessionId = '';
 
       if (scrapeMode === 'realtime' && !currentCid) {
         const warning = 'Realtime mode requires a CID before scraping can begin.';
@@ -743,7 +767,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       console.log(`Starting new scraping session (mode=${scrapeMode}, cid=${currentCid || 'n/a'})...`);
       startScraping();
-      sendResponse({ ok: true, started: true });
+      sendResponse({
+        ok: true,
+        started: true,
+        wizaBatchCount: requestedWizaBatches.length || null
+      });
       return false;
     case 'stopScraping':
       console.log('Stop command received');
@@ -1422,7 +1450,9 @@ function generateRowId(row) {
     if (isWizaScrape()) {
       const wizaIndex = row?.getAttribute('data-p-index') || row?.getAttribute('data-index');
       if (wizaIndex !== null && wizaIndex !== '') {
-        return `wiza:${wizaIndex}`;
+        return wizaBatchNumber > 0
+          ? `wiza:batch-${wizaBatchNumber}:${wizaIndex}`
+          : `wiza:${wizaIndex}`;
       }
     }
     const texts = getActiveRowCells(row)
@@ -1678,6 +1708,273 @@ function getWizaScrollMetrics(container) {
   };
 }
 
+function getWizaCompanySearchInput() {
+  return globalThis.WizaScraperHelpers?.findWizaCompanySearchInput?.(document, isElementVisible) || null;
+}
+
+function getWizaCompanyFilterScope() {
+  return globalThis.WizaScraperHelpers?.findWizaCompanyFilterScope?.(document, isElementVisible) || null;
+}
+
+function getWizaCompanySelectionSnapshot() {
+  return globalThis.WizaScraperHelpers?.getWizaCompanySelectionSnapshot?.(document, isElementVisible) ?? null;
+}
+
+function getWizaClearCompanyButton() {
+  return globalThis.WizaScraperHelpers?.findWizaClearCompanyButton?.(document, isElementVisible) || null;
+}
+
+function getWizaBulkCompanyButton() {
+  return Array.from(document.querySelectorAll('button'))
+    .filter(button => normalizeApolloText(button.textContent).toLowerCase() === 'bulk company search')
+    .find(isElementVisible) || null;
+}
+
+function getWizaBulkCompanyTextarea() {
+  return Array.from(document.querySelectorAll('textarea'))
+    .filter(textarea => {
+      const placeholder = textarea.getAttribute('placeholder') || '';
+      return /e\.g\.|wiza|company/i.test(placeholder);
+    })
+    .find(isElementVisible) || null;
+}
+
+function getWizaIncludeButton() {
+  const textarea = getWizaBulkCompanyTextarea();
+  let node = textarea;
+  while (node && node !== document.body) {
+    const includeButton = Array.from(node.querySelectorAll?.('button') || [])
+      .filter(button => normalizeApolloText(button.textContent).toLowerCase() === 'include')
+      .find(isElementVisible);
+    if (includeButton) {
+      return includeButton;
+    }
+    node = node.parentElement;
+  }
+  return null;
+}
+
+async function waitForWizaElement(getElement, timeoutMs = WIZA_BATCH_ACTION_TIMEOUT_MS, intervalMs = 100) {
+  const start = Date.now();
+  while (isScrapingActive && Date.now() - start < timeoutMs) {
+    const element = getElement();
+    if (element) {
+      return element;
+    }
+    await delay(intervalMs);
+  }
+  return null;
+}
+
+function setWizaTextareaValue(textarea, value) {
+  if (!textarea) {
+    return false;
+  }
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+  if (setter) {
+    setter.call(textarea, value);
+  } else {
+    textarea.value = value;
+  }
+  textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  textarea.dispatchEvent(new Event('change', { bubbles: true }));
+  return textarea.value === value;
+}
+
+function hasWizaNoResultsState() {
+  const text = normalizeApolloText(document.body?.textContent || '');
+  return /(?:no\s+(?:contacts?|results?|leads?)|0\s+(?:contacts?|results?|leads?))/i.test(text);
+}
+
+async function waitForWizaCompanySelectionCleared(previousSnapshot, timeoutMs = WIZA_BATCH_ACTION_TIMEOUT_MS) {
+  const start = Date.now();
+  while (isScrapingActive && Date.now() - start < timeoutMs) {
+    const snapshot = getWizaCompanySelectionSnapshot();
+    if (snapshot === '' || snapshot === null) {
+      return true;
+    }
+    await delay(100);
+  }
+  const snapshot = getWizaCompanySelectionSnapshot();
+  return snapshot === '' || snapshot === null;
+}
+
+async function waitForWizaCompanyClearControl(previousSnapshot, timeoutMs = WIZA_BATCH_ACTION_TIMEOUT_MS) {
+  const start = Date.now();
+  while (isScrapingActive && Date.now() - start < timeoutMs) {
+    const snapshot = getWizaCompanySelectionSnapshot();
+    const button = getWizaClearCompanyButton();
+    const action = globalThis.WizaScraperHelpers?.getWizaCompanySelectionAction?.(
+      snapshot,
+      Boolean(button)
+    ) || (snapshot === '' || snapshot === null
+      ? 'already-clear'
+      : button
+        ? 'clear'
+        : 'wait-for-clear');
+    if (action === 'already-clear') {
+      return { alreadyClear: true, button: null, snapshot };
+    }
+    if (action === 'clear') {
+      return { alreadyClear: false, button, snapshot };
+    }
+    await delay(100);
+  }
+  return {
+    alreadyClear: false,
+    button: null,
+    snapshot: getWizaCompanySelectionSnapshot() || previousSnapshot || null
+  };
+}
+
+async function clearWizaCompanySelection() {
+  const previousSnapshot = getWizaCompanySelectionSnapshot();
+  const clearState = await waitForWizaCompanyClearControl(previousSnapshot);
+  if (clearState.alreadyClear) {
+    logWiza('BATCH_CLEAR_SKIP', {
+      reason: 'already-clear',
+      selectedCompanies: null
+    });
+    return { cleared: true, reason: 'already-clear' };
+  }
+
+  const button = clearState.button;
+  if (!button) {
+    logWiza('BATCH_CLEAR_FAILED', {
+      reason: 'clear-button-not-found',
+      selectedCompanies: clearState.snapshot || previousSnapshot || null
+    }, 'warn');
+    return { cleared: false, reason: 'clear-button-not-found' };
+  }
+
+  logWiza('BATCH_CLEAR_START', {
+    control: button.matches('[data-clear]') ? 'data-clear' : 'clear-all',
+    selectedCompanies: previousSnapshot || null
+  });
+  button.click();
+  const cleared = await waitForWizaCompanySelectionCleared(previousSnapshot);
+  logWiza(cleared ? 'BATCH_CLEAR_COMPLETE' : 'BATCH_CLEAR_FAILED', {
+    selectedCompaniesBefore: previousSnapshot || null,
+    selectedCompaniesAfter: getWizaCompanySelectionSnapshot()
+  }, cleared ? 'log' : 'warn');
+  return { cleared, reason: cleared ? 'cleared' : 'clear-timeout' };
+}
+
+async function waitForWizaBatchResultChange(previousState, timeoutMs = WIZA_BATCH_WAIT_TIMEOUT_MS, intervalMs = 120) {
+  const start = Date.now();
+  let transitionSeen = false;
+  let lastStableKey = '';
+  let stableSamples = 0;
+  let lastState = previousState;
+
+  while (isScrapingActive && Date.now() - start < timeoutMs) {
+    const state = getWizaResultsState();
+    lastState = state;
+    const countBecameKnown = previousState.displayedCount === null && state.displayedCount !== null;
+    const countChanged = previousState.displayedCount !== null
+      && state.displayedCount !== null
+      && state.displayedCount !== previousState.displayedCount;
+    const signatureChanged = Boolean(state.signature && state.signature !== previousState.signature);
+    const zeroResults = state.displayedCount === 0 || (state.rowCount === 0 && hasWizaNoResultsState());
+    const zeroSettled = zeroResults
+      && previousState.displayedCount === 0
+      && previousState.rowCount === 0
+      && !getWizaBulkCompanyTextarea();
+    if (countBecameKnown || countChanged || signatureChanged || zeroSettled) {
+      transitionSeen = true;
+    }
+
+    if (transitionSeen) {
+      const stableKey = JSON.stringify([state.rowCount, state.displayedCount, state.signature]);
+      if (stableKey === lastStableKey) {
+        stableSamples += 1;
+      } else {
+        stableSamples = 0;
+        lastStableKey = stableKey;
+      }
+      if (stableSamples >= 2) {
+        return { ready: true, state };
+      }
+    }
+    await delay(intervalMs);
+  }
+
+  logWiza('BATCH_RESULT_WAIT_TIMEOUT', {
+    previousRows: previousState.rowCount,
+    currentRows: lastState.rowCount,
+    previousDisplayedCount: previousState.displayedCount,
+    currentDisplayedCount: lastState.displayedCount,
+    timeoutMs
+  }, 'warn');
+  return { ready: false, state: lastState };
+}
+
+async function includeWizaCompanyBatch(companies, batchNumber, totalBatches) {
+  const clear = await clearWizaCompanySelection();
+  if (!clear.cleared) {
+    return { included: false, reason: clear.reason };
+  }
+
+  const bulkButton = await waitForWizaElement(getWizaBulkCompanyButton);
+  if (!bulkButton) {
+    return { included: false, reason: 'bulk-company-button-not-found' };
+  }
+
+  const previousState = getWizaResultsState();
+  logWiza('BATCH_BULK_OPEN', { batchNumber, totalBatches, companyCount: companies.length });
+  bulkButton.click();
+
+  const textarea = await waitForWizaElement(getWizaBulkCompanyTextarea);
+  if (!textarea) {
+    return { included: false, reason: 'bulk-company-textarea-not-found' };
+  }
+  const batchText = companies.join('\n');
+  if (!setWizaTextareaValue(textarea, batchText)) {
+    return { included: false, reason: 'bulk-company-textarea-value-not-set' };
+  }
+
+  const includeButton = await waitForWizaElement(getWizaIncludeButton);
+  if (!includeButton) {
+    return { included: false, reason: 'include-button-not-found' };
+  }
+  logWiza('BATCH_INCLUDE_CLICK', { batchNumber, totalBatches, companyCount: companies.length });
+  includeButton.click();
+
+  const result = await waitForWizaBatchResultChange(previousState);
+  if (!result.ready) {
+    return { included: false, reason: 'batch-results-timeout', state: result.state };
+  }
+  logWiza('BATCH_RESULTS_READY', {
+    batchNumber,
+    totalBatches,
+    companyCount: companies.length,
+    rowCount: result.state.rowCount,
+    displayedCount: result.state.displayedCount
+  });
+  return { included: true, state: result.state };
+}
+
+async function includeWizaCompanyBatchWithRetry(companies, batchNumber, totalBatches) {
+  let lastResult = { included: false, reason: 'batch-action-failed' };
+  for (let attempt = 1; attempt <= WIZA_BATCH_RETRY_LIMIT && isScrapingActive; attempt += 1) {
+    lastResult = await includeWizaCompanyBatch(companies, batchNumber, totalBatches);
+    if (lastResult.included) {
+      return lastResult;
+    }
+    if (attempt < WIZA_BATCH_RETRY_LIMIT && isScrapingActive) {
+      logWiza('BATCH_RETRY', {
+        batchNumber,
+        totalBatches,
+        attempt,
+        nextAttempt: attempt + 1,
+        reason: lastResult.reason
+      }, 'warn');
+      await delay(250);
+    }
+  }
+  return lastResult;
+}
+
 function getWizaLoadButtons(size = null) {
   const expectedLabel = size === null
     ? null
@@ -1737,7 +2034,7 @@ async function waitForWizaLoadButton(size = null, timeoutMs = 5000, intervalMs =
   return null;
 }
 
-async function revealWizaLoadButton(size, timeoutMs = 5000) {
+async function revealWizaLoadButton(size, timeoutMs = WIZA_LOAD_BUTTON_WAIT_TIMEOUT_MS) {
   const start = Date.now();
   let scrollAttempts = 0;
   while (isScrapingActive && Date.now() - start < timeoutMs) {
@@ -1810,12 +2107,18 @@ function getWizaDisplayedCount() {
   if (!match) {
     return null;
   }
-  return Number.parseInt(match[1].replace(/,/g, ''), 10) || null;
+  const count = Number.parseInt(match[1].replace(/,/g, ''), 10);
+  return Number.isFinite(count) ? count : null;
 }
 
 function hasWizaExplicitNoMoreState() {
   const text = normalizeApolloText(document.body?.textContent || '');
   return /(?:no\s+more|all)\s+(?:contacts?|results?|leads?)|you(?:'|’)?ve\s+reached\s+the\s+end/i.test(text);
+}
+
+function hasWizaLoadedResults() {
+  const state = getWizaResultsState();
+  return state.rowCount > 0 || (state.displayedCount !== null && state.displayedCount > 0);
 }
 
 function getWizaResultsState() {
@@ -1835,6 +2138,9 @@ async function waitForWizaRowsToStabilize(maxWaitMs = 15000, intervalMs = 120) {
   while (isScrapingActive && Date.now() - start < maxWaitMs) {
     const state = getWizaResultsState();
     lastState = state;
+    if (state.displayedCount === 0 || (state.rowCount === 0 && hasWizaNoResultsState())) {
+      return { ready: true, state, empty: true };
+    }
     if (state.rowCount > 0 && state.signature && state.signature === lastSignature) {
       stableSamples += 1;
       if (stableSamples >= 2) {
@@ -1912,6 +2218,9 @@ async function clickWizaLoadMore(size) {
       .map(candidate => normalizeApolloText(candidate.textContent))
       .filter(text => globalThis.WizaScraperHelpers?.isLoadButtonLabel?.(text)
         || /^Load\s+\d+\s+More$/i.test(text));
+    const noMoreResults = !currentCandidate
+      && !getWizaLoadButtons().length
+      && (hasWizaExplicitNoMoreState() || hasWizaLoadedResults());
     return {
       clicked: false,
       reason: currentCandidate && isButtonDisabled(currentCandidate)
@@ -1919,7 +2228,7 @@ async function clickWizaLoadMore(size) {
         : !button
         ? (getWizaLoadButtons().length
           ? 'load-button-not-ready'
-          : hasWizaExplicitNoMoreState() ? 'no-more-results' : 'load-button-not-found')
+          : noMoreResults ? 'no-more-results' : 'load-button-not-found')
         : 'load-button-disabled',
       candidates
     };
@@ -2097,15 +2406,29 @@ async function emitWizaRows(entries) {
   return pageBatch.length;
 }
 
-async function startWizaScraping() {
-  wizaSessionId = `wiza-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+async function startWizaScraping(options = {}) {
+  const {
+    batchMode = false,
+    batchNumber = 0,
+    totalBatches = 0
+  } = options;
+  if (!batchMode || !wizaSessionId) {
+    wizaSessionId = `wiza-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+  wizaBatchNumber = batchMode ? batchNumber : 0;
   logWiza('START', {
     selectedSize: wizaLoadSize,
     mode: scrapeMode,
-    cid: currentCid || null
+    cid: currentCid || null,
+    batchNumber: batchMode ? batchNumber : null,
+    totalBatches: batchMode ? totalBatches : null
   });
-  isScrapeLoopRunning = true;
+  if (!batchMode) {
+    isScrapeLoopRunning = true;
+  }
   startSecurityChallengeObserver();
+
+  let outcome = { completed: false, reason: 'wiza-scrape-incomplete' };
 
   try {
     const initialReady = await waitForWizaRowsToStabilize();
@@ -2117,7 +2440,22 @@ async function startWizaScraping() {
         displayedCount: initialReady.state?.displayedCount || null
       }, 'warn');
       isScrapingActive = false;
-      return;
+      outcome = { completed: false, reason: scrapeStopReason };
+      return outcome;
+    }
+
+    if (initialReady.empty || initialReady.state.rowCount === 0) {
+      scrapeStopReason = 'wiza-empty-batch';
+      logWiza('BATCH_EMPTY', {
+        batchNumber: batchMode ? batchNumber : null,
+        totalBatches: batchMode ? totalBatches : null,
+        displayedCount: initialReady.state.displayedCount
+      });
+      outcome = { completed: true, reason: scrapeStopReason };
+      if (!batchMode) {
+        isScrapingActive = false;
+      }
+      return outcome;
     }
 
     let previousState = initialReady.state;
@@ -2146,7 +2484,11 @@ async function startWizaScraping() {
           totalRowsScraped,
           candidates: load.candidates || []
         }, scrapeStopReason === 'wiza-no-more-results' || scrapeStopReason === 'wiza-load-button-disabled' ? 'log' : 'warn');
-        isScrapingActive = false;
+        const completed = load.reason === 'no-more-results' || load.reason === 'load-button-disabled';
+        outcome = { completed, reason: scrapeStopReason };
+        if (!completed || !batchMode) {
+          isScrapingActive = false;
+        }
         break;
       }
 
@@ -2181,6 +2523,7 @@ async function startWizaScraping() {
           totalRowsScraped
         }, 'warn');
         isScrapingActive = false;
+        outcome = { completed: false, reason: scrapeStopReason };
         break;
       }
 
@@ -2189,13 +2532,21 @@ async function startWizaScraping() {
       const loadedRows = await collectWizaRows();
       const emittedCount = await emitWizaRows(loadedRows);
       if (!emittedCount && result.state.displayedCount <= (previousState.displayedCount || 0)) {
-        scrapeStopReason = 'wiza-no-new-rows';
+        const noMoreResults = hasWizaExplicitNoMoreState()
+          || (!getWizaLoadButtons().length && hasWizaLoadedResults());
+        scrapeStopReason = noMoreResults ? 'wiza-no-more-results' : 'wiza-no-new-rows';
         logWiza('STOP', {
           reason: scrapeStopReason,
           renderedRows: result.state.rowCount,
-          totalRowsScraped
-        }, 'warn');
-        isScrapingActive = false;
+          totalRowsScraped,
+          displayedCount: result.state.displayedCount,
+          previousDisplayedCount: previousState.displayedCount
+        }, noMoreResults ? 'log' : 'warn');
+        const completed = noMoreResults;
+        if (!completed || !batchMode) {
+          isScrapingActive = false;
+        }
+        outcome = { completed, reason: scrapeStopReason };
         break;
       }
       previousState = getWizaResultsState();
@@ -2205,13 +2556,133 @@ async function startWizaScraping() {
     scrapeStopReason = 'wiza-scrape-error';
     logWiza('STOP', { reason: scrapeStopReason, error: error?.message || String(error) }, 'error');
     isScrapingActive = false;
+    outcome = { completed: false, reason: scrapeStopReason };
+  } finally {
+    if (!batchMode) {
+      isScrapeLoopRunning = false;
+    }
+    if (!batchMode && !isScrapingActive) {
+      const completedRows = totalRowsScraped;
+      logWiza('COMPLETE', { reason: scrapeStopReason, totalRowsScraped: completedRows });
+      cleanupMemory();
+      console.log(`[WIZA] Scraping stopped (${scrapeStopReason}), memory cleaned`);
+    }
+  }
+  return outcome;
+}
+
+async function startWizaBatchScraping() {
+  const run = wizaBatchRun;
+  if (!run || !run.batches.length) {
+    return startWizaScraping();
+  }
+
+  wizaSessionId = `wiza-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  isScrapeLoopRunning = true;
+  startSecurityChallengeObserver();
+  logWiza('BATCH_RUN_START', {
+    totalBatches: run.batches.length,
+    totalCompanies: run.batches.reduce((total, batch) => total + batch.length, 0)
+  });
+  run.completedBatches = 0;
+
+  try {
+    for (let index = 0; index < run.batches.length && isScrapingActive; index += 1) {
+      const batchNumber = index + 1;
+      const companies = run.batches[index];
+      run.batchIndex = index;
+      wizaBatchNumber = batchNumber;
+
+      logWiza('BATCH_START', {
+        batchNumber,
+        totalBatches: run.batches.length,
+        companyCount: companies.length
+      });
+
+      const included = await includeWizaCompanyBatchWithRetry(companies, batchNumber, run.batches.length);
+      if (!included.included) {
+        if (!isScrapingActive) {
+          break;
+        }
+        scrapeStopReason = `wiza-batch-${included.reason}`;
+        logWiza('STOP', {
+          reason: scrapeStopReason,
+          batchNumber,
+          totalBatches: run.batches.length
+        }, 'warn');
+        try {
+          await chrome.runtime.sendMessage({
+            type: 'error',
+            message: `Wiza batch ${batchNumber}/${run.batches.length} stopped: ${included.reason}.`
+          });
+        } catch (error) {
+          console.warn('[WIZA] Failed to report batch failure:', error);
+        }
+        isScrapingActive = false;
+        break;
+      }
+
+      const result = await startWizaScraping({
+        batchMode: true,
+        batchNumber,
+        totalBatches: run.batches.length
+      });
+      if (!result.completed) {
+        if (!isScrapingActive) {
+          break;
+        }
+        scrapeStopReason = result.reason || 'wiza-batch-incomplete';
+        isScrapingActive = false;
+        break;
+      }
+
+      // Give a user stop message queued during the final row emission a chance
+      // to land before the controller starts the next company batch.
+      await delay(0);
+      if (!isScrapingActive) {
+        break;
+      }
+
+      logWiza('BATCH_COMPLETE', {
+        batchNumber,
+        totalBatches: run.batches.length,
+        reason: result.reason,
+        totalRowsScraped
+      });
+      run.completedBatches = batchNumber;
+    }
+
+    if (isScrapingActive && run.batchIndex === run.batches.length - 1) {
+      scrapeStopReason = 'wiza-batches-complete';
+      isScrapingActive = false;
+    }
+  } catch (error) {
+    console.error('[WIZA] Error during company batch run:', error);
+    scrapeStopReason = 'wiza-batch-run-error';
+    isScrapingActive = false;
+    try {
+      await chrome.runtime.sendMessage({
+        type: 'error',
+        message: `Wiza company batch run stopped: ${error?.message || String(error)}`
+      });
+    } catch (sendError) {
+      console.warn('[WIZA] Failed to report batch-run error:', sendError);
+    }
   } finally {
     isScrapeLoopRunning = false;
     if (!isScrapingActive) {
+      const completedRows = totalRowsScraped;
       cleanupMemory();
-      logWiza('COMPLETE', { reason: scrapeStopReason, totalRowsScraped });
-      console.log(`[WIZA] Scraping stopped (${scrapeStopReason}), memory cleaned`);
+      logWiza('COMPLETE', {
+        reason: scrapeStopReason,
+        totalBatches: run.batches.length,
+        completedBatches: run.completedBatches || 0,
+        totalRowsScraped: completedRows
+      });
+      console.log(`[WIZA] Company batch run stopped (${scrapeStopReason}), memory cleaned`);
     }
+    wizaBatchRun = null;
+    wizaBatchNumber = 0;
   }
 }
 
@@ -2578,7 +3049,7 @@ async function runStopAndExclude() {
 
 async function startScraping() {
   if (isWizaScrape()) {
-    return startWizaScraping();
+    return wizaBatchRun ? startWizaBatchScraping() : startWizaScraping();
   }
   console.log(`Starting scraping iteration ${scrapeIteration}...`);
   isScrapeLoopRunning = true;
@@ -2992,3 +3463,29 @@ function cleanupMemory(options = {}) {
 window.addEventListener('unload', () => {
   cleanupMemory();
 });
+
+// Test-only hooks are enabled only by isolated local fixture tests. The flag
+// is not present in normal extension pages, so production behavior is unchanged.
+if (globalThis.__WIZA_SCRAPER_TEST__) {
+  globalThis.__WizaScraperTestHooks = Object.freeze({
+    getWizaCompanySearchInput,
+    getWizaCompanyFilterScope,
+    getWizaCompanySelectionSnapshot,
+    getWizaClearCompanyButton,
+    waitForWizaCompanyClearControl,
+    clearWizaCompanySelection,
+    includeWizaCompanyBatch,
+    includeWizaCompanyBatchWithRetry,
+    startWizaBatchScraping,
+    setWizaBatchRun(batches) {
+      wizaBatchRun = { batches, batchIndex: -1 };
+    },
+    setWizaTestState({ activeSite = 'wiza', mode = 'save' } = {}) {
+      activeScrapeSite = activeSite;
+      scrapeMode = mode;
+    },
+    setWizaScrapeActive(value) {
+      isScrapingActive = Boolean(value);
+    }
+  });
+}
