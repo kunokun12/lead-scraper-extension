@@ -11,11 +11,20 @@ document.addEventListener('DOMContentLoaded', () => {
     const cidInput = document.getElementById('cidInput');
     const wizaCompanyListField = document.getElementById('wizaCompanyListField');
     const wizaCompanyListInput = document.getElementById('wizaCompanyList');
+    const wizaMiscField = document.getElementById('wizaMiscField');
+    const wizaLocationListInput = document.getElementById('wizaLocationList');
+    const wizaLocationInputStartButton = document.getElementById('wizaLocationInputStartButton');
+    const wizaLocationInputStatus = document.getElementById('wizaLocationInputStatus');
+    const mainTabButton = document.getElementById('mainTabButton');
+    const miscTabButton = document.getElementById('miscTabButton');
+    const mainTabPanel = document.getElementById('mainTabPanel');
+    const miscTabPanel = document.getElementById('miscTabPanel');
     const resultsStatus = document.getElementById('resultsStatus');
     const themeToggle = document.getElementById('themeToggle');
     const activeTabLabel = document.getElementById('activeTabLabel');
     const modeHint = document.getElementById('modeHint');
     const modeRadios = document.querySelectorAll('input[name="runMode"]');
+    let activeToolbarTab = 'main';
     let columnNames = {};
     let currentCid = '';
     let currentMode = 'realtime';
@@ -66,6 +75,23 @@ document.addEventListener('DOMContentLoaded', () => {
         return WIZA_LOAD_SIZES.includes(parsed) ? parsed : DEFAULT_WIZA_LOAD_SIZE;
     }
 
+    function setToolbarTab(tab) {
+        const showMisc = tab === 'misc' && miscTabButton && !miscTabButton.hidden;
+        activeToolbarTab = showMisc ? 'misc' : 'main';
+        if (mainTabButton) {
+            mainTabButton.setAttribute('aria-selected', String(!showMisc));
+        }
+        if (miscTabButton) {
+            miscTabButton.setAttribute('aria-selected', String(showMisc));
+        }
+        if (mainTabPanel) {
+            mainTabPanel.hidden = showMisc;
+        }
+        if (miscTabPanel) {
+            miscTabPanel.hidden = !showMisc;
+        }
+    }
+
     chrome.storage.local.get([
         'columnNames',
         'themePreference',
@@ -73,7 +99,8 @@ document.addEventListener('DOMContentLoaded', () => {
         'runModePreference',
         'autoExcludeEnabled',
         'autoExcludeLimit',
-        'lastWizaLoadSize'
+        'lastWizaLoadSize',
+        'lastWizaLocationList'
     ], result => {
         if (result.columnNames) {
             columnNames = result.columnNames;
@@ -89,6 +116,9 @@ document.addEventListener('DOMContentLoaded', () => {
             : DEFAULT_AUTO_EXCLUDE_ENABLED;
         autoExcludeLimitInput.value = String(normalizeAutoExcludeLimit(result.autoExcludeLimit));
         wizaLoadSizeInput.value = String(normalizeWizaLoadSize(result.lastWizaLoadSize));
+        if (wizaLocationListInput && typeof result.lastWizaLocationList === 'string') {
+            wizaLocationListInput.value = result.lastWizaLocationList;
+        }
         setSelectedMode(result.runModePreference || DEFAULT_MODE);
         applyTheme(result.themePreference || DEFAULT_THEME);
         updateModeState();
@@ -220,6 +250,64 @@ document.addEventListener('DOMContentLoaded', () => {
         wizaLoadSizeInput.value = String(value);
         chrome.storage.local.set({ lastWizaLoadSize: value });
     });
+
+    wizaLocationListInput?.addEventListener('change', () => {
+        chrome.storage.local.set({ lastWizaLocationList: wizaLocationListInput.value });
+    });
+
+    async function startWizaLocationInput() {
+        const rawLocations = wizaLocationListInput?.value || '';
+        if (!rawLocations.trim()) {
+            if (wizaLocationInputStatus) {
+                wizaLocationInputStatus.textContent = 'Enter at least one location first.';
+            }
+            wizaLocationListInput?.focus();
+            return;
+        }
+
+        const button = wizaLocationInputStartButton;
+        if (button) {
+            button.disabled = true;
+            button.textContent = 'Inputting Locations...';
+        }
+        if (wizaLocationInputStatus) {
+            wizaLocationInputStatus.textContent = 'Waiting for Wiza location results...';
+        }
+
+        try {
+            const tab = await resolveScrapeTab();
+            if (!tab || !isWizaTab(tab)) {
+                throw new Error('Open a Wiza app tab before inputting locations.');
+            }
+            await injectContentScript(tab.id);
+            const response = await chrome.tabs.sendMessage(tab.id, {
+                action: 'inputWizaLocations',
+                wizaLocationList: rawLocations
+            });
+            if (!response?.ok || !response.applied) {
+                throw new Error(response?.message || response?.error || 'Wiza location input failed.');
+            }
+            if (wizaLocationInputStatus) {
+                wizaLocationInputStatus.textContent = `Inputted ${response.selected || 0} location${response.selected === 1 ? '' : 's'} into Wiza.`;
+            }
+        } catch (error) {
+            console.error('Error inputting Wiza locations:', error);
+            if (wizaLocationInputStatus) {
+                wizaLocationInputStatus.textContent = error?.message || 'Wiza location input failed.';
+            }
+        } finally {
+            if (button) {
+                button.disabled = false;
+                button.textContent = 'Start Inputting Locations';
+            }
+        }
+    }
+
+    wizaLocationInputStartButton?.addEventListener('click', startWizaLocationInput);
+
+    mainTabButton?.addEventListener('click', () => setToolbarTab('main'));
+    miscTabButton?.addEventListener('click', () => setToolbarTab('misc'));
+    setToolbarTab('main');
 
     function createHeaderCell(key) {
         const th = document.createElement('th');
@@ -456,6 +544,24 @@ document.addEventListener('DOMContentLoaded', () => {
             wizaCompanyListInput.disabled = !wiza;
             wizaCompanyListInput.title = wiza
                 ? 'Wiza accepts up to 1,000 companies per bulk search; the full list will be processed in batches.'
+                : 'Only used when the target tab is Wiza.';
+        }
+        if (wizaMiscField) {
+            wizaMiscField.hidden = !wiza;
+        }
+        if (miscTabButton) {
+            miscTabButton.hidden = !wiza;
+            if (!wiza && activeToolbarTab === 'misc') {
+                setToolbarTab('main');
+            }
+        }
+        if (wizaLocationInputStartButton) {
+            wizaLocationInputStartButton.disabled = !wiza;
+        }
+        if (wizaLocationListInput) {
+            wizaLocationListInput.disabled = !wiza;
+            wizaLocationListInput.title = wiza
+                ? 'Click Start Inputting Locations to enter these locations in Wiza.'
                 : 'Only used when the target tab is Wiza.';
         }
     }

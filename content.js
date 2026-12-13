@@ -37,10 +37,13 @@ let wizaLoadSize = 100;
 let wizaSessionId = '';
 let wizaBatchRun = null;
 let wizaBatchNumber = 0;
+let wizaLocationInputInFlight = false;
 const WIZA_BATCH_WAIT_TIMEOUT_MS = Number(globalThis.__WIZA_BATCH_WAIT_TIMEOUT_MS) || 30000;
 const WIZA_BATCH_ACTION_TIMEOUT_MS = Number(globalThis.__WIZA_BATCH_ACTION_TIMEOUT_MS) || 10000;
 const WIZA_LOAD_BUTTON_WAIT_TIMEOUT_MS = Number(globalThis.__WIZA_LOAD_BUTTON_WAIT_TIMEOUT_MS) || 5000;
 const WIZA_BATCH_RETRY_LIMIT = 3;
+const WIZA_LOCATION_ACTION_TIMEOUT_MS = Number(globalThis.__WIZA_LOCATION_ACTION_TIMEOUT_MS) || 5000;
+const WIZA_LOCATION_RETRY_LIMIT = 3;
 // Apollo's zp_* classes are generated and change between deployments. Use the
 // stable accessibility attributes exposed by the table instead.
 const APOLLO_ROW_SELECTOR = '[role="row"][aria-rowindex]';
@@ -664,6 +667,58 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       enableElementSelection('next');
       sendResponse({ ok: true });
       return false;
+    case 'inputWizaLocations': {
+      activeScrapeSite = getCurrentScrapeSite();
+      if (activeScrapeSite !== 'wiza') {
+        sendResponse({
+          ok: false,
+          error: 'wiza-tab-required',
+          message: 'Open a Wiza app tab before inputting locations.'
+        });
+        return false;
+      }
+      if (isScrapingActive || isScrapeLoopRunning || wizaLocationInputInFlight) {
+        sendResponse({
+          ok: false,
+          error: 'wiza-location-input-busy',
+          message: 'Wiza location input is unavailable while scraping is active.'
+        });
+        return false;
+      }
+
+      const rawLocationList = typeof message.wizaLocationList === 'string'
+        ? message.wizaLocationList
+        : '';
+      const locations = globalThis.WizaScraperHelpers?.splitLocationList?.(rawLocationList) || [];
+      if (!locations.length) {
+        sendResponse({
+          ok: false,
+          error: 'wiza-location-list-empty',
+          message: 'Please enter at least one non-empty Wiza location per line or separated by commas.'
+        });
+        return false;
+      }
+
+      wizaLocationInputInFlight = true;
+      applyWizaLocationFiltersWithRetry(locations)
+        .then(result => sendResponse({
+          ok: result.applied,
+          applied: result.applied,
+          reason: result.reason,
+          selected: result.selected,
+          message: result.applied ? '' : `Wiza location setup stopped: ${result.reason}.`
+        }))
+        .catch(error => sendResponse({
+          ok: false,
+          applied: false,
+          error: 'wiza-location-input-error',
+          message: error?.message || String(error)
+        }))
+        .finally(() => {
+          wizaLocationInputInFlight = false;
+        });
+      return true;
+    }
     case 'startScraping':
       activeScrapeSite = getCurrentScrapeSite();
       const rawWizaCompanyList = typeof message.wizaCompanyList === 'string'
@@ -766,7 +821,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       console.log(`Starting new scraping session (mode=${scrapeMode}, cid=${currentCid || 'n/a'})...`);
-      startScraping();
+      startScraping().catch(error => {
+        console.error('[WIZA] Failed to start scraping:', error);
+        scrapeStopReason = 'wiza-start-error';
+        isScrapingActive = false;
+        cleanupMemory();
+      });
       sendResponse({
         ok: true,
         started: true,
@@ -1706,6 +1766,207 @@ function getWizaScrollMetrics(container) {
     scrollHeight: Math.round(container.scrollHeight),
     atBottom: container.scrollTop >= container.scrollHeight - container.clientHeight - 1
   };
+}
+
+function getWizaLocationFilterButton() {
+  return Array.from(document.querySelectorAll('button'))
+    .filter(isElementVisible)
+    .find(button => {
+      const label = Array.from(button.querySelectorAll('label'))
+        .map(node => normalizeApolloText(node.textContent))
+        .find(text => text === 'Location');
+      return label === 'Location' || normalizeApolloText(button.textContent) === 'Location';
+    }) || null;
+}
+
+function getWizaLocationSearchInput() {
+  const candidates = Array.from(document.querySelectorAll('input'))
+    .filter(input => {
+      const marker = [
+        input.getAttribute('aria-placeholder'),
+        input.getAttribute('placeholder')
+      ].filter(Boolean).join(' ');
+      return /type\s+to\s+search\s+for\s+locations/i.test(marker);
+    });
+  return candidates.find(isElementVisible) || candidates[0] || null;
+}
+
+function getWizaLocationFilterScope(input = getWizaLocationSearchInput()) {
+  const tags = input?.closest?.('[data-tags]');
+  if (!tags) {
+    return null;
+  }
+
+  let node = tags.parentElement;
+  while (node && node !== document.body) {
+    const locationInput = node.querySelector?.('input[aria-placeholder="Type to search for locations"]');
+    if (locationInput === input && node.querySelector?.('[role="listbox"]')) {
+      return node;
+    }
+    node = node.parentElement;
+  }
+  return null;
+}
+
+function isWizaLocationOperationActive() {
+  return isScrapingActive || wizaLocationInputInFlight;
+}
+
+async function waitForWizaLocationElement(getElement, timeoutMs = WIZA_LOCATION_ACTION_TIMEOUT_MS, intervalMs = 80) {
+  const start = Date.now();
+  while (isWizaLocationOperationActive() && Date.now() - start < timeoutMs) {
+    const element = getElement();
+    if (element) {
+      return element;
+    }
+    await delay(intervalMs);
+  }
+  return null;
+}
+
+function getWizaLocationSelectionLabels(input = getWizaLocationSearchInput()) {
+  const tags = input?.closest?.('[data-tags]');
+  if (!tags) {
+    return [];
+  }
+  return Array.from(tags.children)
+    .filter(child => child !== input && !child.contains(input))
+    .map(child => normalizeApolloText(child.textContent))
+    .filter(Boolean);
+}
+
+function isWizaLocationSelected(location, input = getWizaLocationSearchInput()) {
+  const normalizedLocation = normalizeApolloText(location).toLocaleLowerCase();
+  return getWizaLocationSelectionLabels(input)
+    .some(value => value.toLocaleLowerCase() === normalizedLocation);
+}
+
+function findWizaLocationOption(location, input = getWizaLocationSearchInput()) {
+  const scope = getWizaLocationFilterScope(input);
+  if (!scope) {
+    return null;
+  }
+
+  const normalizedLocation = normalizeApolloText(location);
+  const optionId = `multiselect-option-${normalizedLocation.toLocaleLowerCase()}`;
+  const optionById = document.getElementById(optionId);
+  if (optionById && scope.contains(optionById) && isElementVisible(optionById)) {
+    return optionById;
+  }
+
+  return Array.from(scope.querySelectorAll('[role="option"]'))
+    .filter(isElementVisible)
+    .find(option => {
+      const label = option.querySelector('label');
+      const optionText = normalizeApolloText(label?.textContent || option.textContent);
+      return optionText.toLocaleLowerCase() === normalizedLocation.toLocaleLowerCase();
+    }) || null;
+}
+
+async function waitForWizaLocationFilterInput(timeoutMs = WIZA_LOCATION_ACTION_TIMEOUT_MS) {
+  const existingInput = getWizaLocationSearchInput();
+  if (existingInput && isElementVisible(existingInput)) {
+    return existingInput;
+  }
+
+  const button = await waitForWizaLocationElement(getWizaLocationFilterButton, timeoutMs, 80);
+  if (!button) {
+    return null;
+  }
+  button.click();
+  return waitForWizaLocationElement(
+    () => getWizaLocationSearchInput() && isElementVisible(getWizaLocationSearchInput())
+      ? getWizaLocationSearchInput()
+      : null,
+    timeoutMs,
+    80
+  );
+}
+
+function setWizaLocationSearchValue(input, value) {
+  if (!input) {
+    return false;
+  }
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+  if (setter) {
+    setter.call(input, value);
+  } else {
+    input.value = value;
+  }
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  return input.value === value;
+}
+
+async function selectWizaLocation(location, locationNumber, totalLocations) {
+  if (!isWizaLocationOperationActive()) {
+    return { selected: false, reason: 'cancelled' };
+  }
+
+  const input = await waitForWizaLocationFilterInput();
+  if (!input) {
+    return { selected: false, reason: 'location-filter-not-found' };
+  }
+  if (isWizaLocationSelected(location, input)) {
+    return { selected: true, reason: 'already-selected' };
+  }
+  if (!setWizaLocationSearchValue(input, location)) {
+    return { selected: false, reason: 'location-input-value-not-set' };
+  }
+
+  const option = await waitForWizaLocationElement(
+    () => findWizaLocationOption(location, input),
+    WIZA_LOCATION_ACTION_TIMEOUT_MS,
+    80
+  );
+  if (!option) {
+    return { selected: false, reason: 'location-option-not-found' };
+  }
+
+  logWiza('LOCATION_SELECT', {
+    location,
+    locationNumber,
+    totalLocations,
+    optionId: option.id || null
+  });
+  option.click();
+  await delay(0);
+  return { selected: true, reason: 'selected' };
+}
+
+async function applyWizaLocationFilters(locations) {
+  const normalizedLocations = globalThis.WizaScraperHelpers?.splitLocationList?.(locations) || [];
+  for (let index = 0; index < normalizedLocations.length; index += 1) {
+    if (!isWizaLocationOperationActive()) {
+      return { applied: false, reason: 'cancelled', selected: index };
+    }
+    const location = normalizedLocations[index];
+    const result = await selectWizaLocation(location, index + 1, normalizedLocations.length);
+    if (!result.selected) {
+      return { applied: false, reason: result.reason, selected: index };
+    }
+  }
+  return { applied: true, reason: normalizedLocations.length ? 'selected' : 'no-locations', selected: normalizedLocations.length };
+}
+
+async function applyWizaLocationFiltersWithRetry(locations) {
+  const normalizedLocations = globalThis.WizaScraperHelpers?.splitLocationList?.(locations) || [];
+  for (let attempt = 1; attempt <= WIZA_LOCATION_RETRY_LIMIT && isWizaLocationOperationActive(); attempt += 1) {
+    const result = await applyWizaLocationFilters(normalizedLocations);
+    if (result.applied || result.reason === 'cancelled') {
+      return result;
+    }
+    if (attempt < WIZA_LOCATION_RETRY_LIMIT && isWizaLocationOperationActive()) {
+      logWiza('LOCATION_RETRY', {
+        attempt,
+        nextAttempt: attempt + 1,
+        reason: result.reason,
+        selected: result.selected
+      }, 'warn');
+      await delay(250);
+    }
+  }
+  return { applied: false, reason: 'location-retry-exhausted', selected: 0 };
 }
 
 function getWizaCompanySearchInput() {
@@ -3468,6 +3729,12 @@ window.addEventListener('unload', () => {
 // is not present in normal extension pages, so production behavior is unchanged.
 if (globalThis.__WIZA_SCRAPER_TEST__) {
   globalThis.__WizaScraperTestHooks = Object.freeze({
+    getWizaLocationFilterButton,
+    getWizaLocationSearchInput,
+    findWizaLocationOption,
+    selectWizaLocation,
+    applyWizaLocationFilters,
+    applyWizaLocationFiltersWithRetry,
     getWizaCompanySearchInput,
     getWizaCompanyFilterScope,
     getWizaCompanySelectionSnapshot,
