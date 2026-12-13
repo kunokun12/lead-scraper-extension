@@ -28,6 +28,15 @@ assert.equal(helpers.getWizaCompanySelectionAction('', false), 'already-clear');
 assert.equal(helpers.getWizaCompanySelectionAction(null, false), 'already-clear');
 assert.equal(helpers.getWizaCompanySelectionAction('Acme', true), 'clear');
 assert.equal(helpers.getWizaCompanySelectionAction('Acme', false), 'wait-for-clear');
+assert.deepEqual(Array.from(helpers.splitLocationList(' United States, Canada\nUnited States\r\n  Germany ')), [
+  'United States',
+  'Canada',
+  'Germany'
+]);
+assert.deepEqual(Array.from(helpers.splitLocationList(['Japan', '', ' japan ', 'Australia'])), [
+  'Japan',
+  'Australia'
+]);
 for (const size of helpers.LOAD_SIZES) {
   assert.equal(helpers.normalizeLoadSize(size), size);
   assert.equal(helpers.getLoadButtonLabel(size), `Load ${size} More`);

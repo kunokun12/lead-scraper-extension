@@ -47,6 +47,24 @@
     return batches;
   }
 
+  function splitLocationList(rawList) {
+    const values = Array.isArray(rawList)
+      ? rawList
+      : String(rawList || '').split(/[\r\n,]+/);
+    const locations = [];
+    const seen = new Set();
+    for (const value of values) {
+      const location = normalizeText(value);
+      const key = location.toLocaleLowerCase();
+      if (!location || seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      locations.push(location);
+    }
+    return locations;
+  }
+
   function findWizaCompanySearchInput(root, isVisible = () => true) {
     if (!root?.querySelectorAll) {
       return null;
@@ -215,6 +233,7 @@
     normalizeText,
     normalizeCompanyList,
     splitCompanyList,
+    splitLocationList,
     findWizaCompanySearchInput,
     findWizaCompanyFilterScope,
     getWizaCompanySelectionSnapshot,
