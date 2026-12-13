@@ -1,42 +1,62 @@
 # Apollo Scraper Extension
 
-A simple Chrome extension for scraping data from Apollo, Seamless, and Wiza. This is for personal use only.
+A lightweight Chrome extension for scraping lead and company data from **Apollo.io**, **Seamless.ai**, and **Wiza** directly from your browser.
+
+> **Note:** This extension is intended for personal use only. Please respect each platform's terms of service when using this tool.
+
+---
+
+## Features
+
+- **Multi-Platform Support:** Scrape prospect and company data from **Apollo**, **Seamless**, and **Wiza**.
+- **Apollo Smart Scraping:**
+  - Configurable maximum page limits (e.g., 3 pages for free/non-working accounts, up to 100 pages for paid/working accounts).
+  - **Automatic Company Exclusion:** Enabled by default—automatically excludes a company after a configured number of leads (150 by default) and resumes with the next results.
+- **Wiza Automation & Scraping:**
+  - **Configurable Load Size:** Choose between **Load 25 More**, **Load 50 More**, **Load 75 More**, or **Load 100 More** (100 is the default; your selection is remembered).
+  - **Continuous Loading:** Automatically advances through Wiza's Load More control until no more rows are available.
+  - **Clean LinkedIn URLs:** Keeps Wiza lead LinkedIn URLs strictly in the LinkedIn URL column without substituting X/Twitter or other social links.
+  - **Wiza Location Filter Automation (Misc Tab):** Paste a list of locations (one per line or comma-separated) in the **Misc** tab to automatically search and select them in Wiza's Location filter with built-in retry handling.
+- **Table Customization:** Rename and remove columns in the results table—your column preferences are saved automatically.
+
+---
 
 ## Installation
 
-### Option 1: Using Git
+### 1. Get the Extension Files
+Clone the repository using Git:
 ```bash
 git clone https://github.com/kunokun12/apollo-scraper.git
 ```
+*(Or download the repository ZIP and extract it to a folder on your computer.)*
 
-### Option 2: Manual Download
-1. Download the extension files to your computer
+### 2. Load into Chrome
+1. Open Chrome and navigate to `chrome://extensions/`.
+2. Enable **Developer mode** using the toggle in the top-right corner.
+3. Click **Load unpacked** and select the `apollo-scraper` directory.
+4. Pin or open the extension from your Chrome toolbar.
 
-### Loading the Extension
-1. Open Chrome and go to `chrome://extensions/`
-2. Enable "Developer mode" (toggle in the top-right corner)
-3. Click "Load unpacked" and select the extension directory
-4. The extension should now appear in your Chrome toolbar
+---
 
 ## Usage
 
-### Before Starting
-- Make sure the company exclude filter is visible in Apollo before clicking "Start Scraping"
-- Required: Set your Apollo search settings as shown below before scraping. This ensures all required columns load consistently and the scraper captures complete data.
-- For Wiza, open `wiza.co/app` or a Wiza prospect page. Choose **Load 25 More**, **Load 50 More**, **Load 75 More**, or **Load 100 More**; 100 is the default. Wiza scraping continues through its Load More control until no more rows are available.
+### Apollo Setup
+- Make sure the **company exclude filter** is visible in Apollo before clicking **Start Scraping**.
+- Configure your Apollo search settings as shown below so all required columns load consistently:
 
 ![Apollo Search Settings](Search%20Field.png)
 
-### Settings
-- **Free/Non-working account**: Set maximum pages to 3
-- **Paid/Working account**: You can set up to 100 pages
-- **Automatic company exclusion**: Enabled by default. Apollo scraping automatically excludes a company after the configured number of leads (150 by default), then resumes with the next results.
-- **Wiza load size**: The selected Wiza batch size is remembered by the extension. Wiza lead LinkedIn URLs are kept in the LinkedIn URL column; X/Twitter and other social links are not substituted there.
+| Account Type | Recommended Max Pages |
+| :--- | :--- |
+| Free / Non-working account | `3` |
+| Paid / Working account | Up to `100` |
 
-### Customization
-- You can rename and remove columns in the table
-- Your column preferences will be remembered by the extension
+### Wiza Setup
+1. Open `wiza.co/app` or a Wiza prospect page.
+2. *(Optional)* Use the **Misc** tab in the extension popup to bulk-input **Wiza Locations** (separated by new lines or commas) before scraping.
+3. Select your preferred **Wiza Load Size** (`25`, `50`, `75`, or `100` — default `100`).
+4. Click **Start Scraping** to collect rows until all available results are loaded.
 
-## Notes
-- This extension is for personal use only
-- Make sure to follow Apollo's terms of service when using this tool
+### Customizing Output
+- Rename or remove columns directly in the extension's table view.
+- All column preferences and Wiza load size selections persist across sessions.
