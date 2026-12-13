@@ -1,12 +1,12 @@
 # Lead Scraper Extension
 
-<p align="left">
-  <img src="https://img.shields.io/badge/Apollo.io-FF6B35?style=for-the-badge&logo=apollo-io&logoColor=white" alt="Apollo.io" />
-  <img src="https://img.shields.io/badge/Seamless.ai-0066FF?style=for-the-badge&logo=lightning&logoColor=white" alt="Seamless.ai" />
-  <img src="https://img.shields.io/badge/Wiza-6C5CE7?style=for-the-badge&logo=sparkles&logoColor=white" alt="Wiza" />
-</p>
-
 A lightweight Chrome extension for scraping lead and company data from **Apollo.io**, **Seamless.ai**, and **Wiza** directly from your browser.
+
+| Platform | Website |
+| :---: | :--- |
+| <img src="https://www.google.com/s2/favicons?domain=apollo.io&sz=64" width="28" height="28" alt="Apollo.io" /> | **Apollo.io** (`app.apollo.io`) |
+| <img src="https://www.google.com/s2/favicons?domain=seamless.ai&sz=64" width="28" height="28" alt="Seamless.ai" /> | **Seamless.ai** (`login.seamless.ai`) |
+| <img src="https://www.google.com/s2/favicons?domain=wiza.co&sz=64" width="28" height="28" alt="Wiza" /> | **Wiza** (`wiza.co/app`) |
 
 > **Note:** This extension is intended for personal use only. Please respect each platform's terms of service when using this tool.
 
