@@ -1,68 +1,66 @@
 # Lead Scraper Extension
 
-A lightweight Chrome extension for scraping lead and company data from **Apollo.io**, **Seamless.ai**, and **Wiza** directly from your browser.
+A lightweight Chrome Extension (Manifest V3) for automated B2B lead extraction, contact enrichment, and workflow automation across **Apollo.io**, **Seamless.ai**, and **Wiza**.
 
-| Platform | Website |
-| :---: | :--- |
-| <img src="https://www.google.com/s2/favicons?domain=apollo.io&sz=64" width="28" height="28" alt="Apollo.io" /> | **Apollo.io** (`app.apollo.io`) |
-| <img src="https://www.google.com/s2/favicons?domain=seamless.ai&sz=64" width="28" height="28" alt="Seamless.ai" /> | **Seamless.ai** (`login.seamless.ai`) |
-| <img src="https://www.google.com/s2/favicons?domain=wiza.co&sz=64" width="28" height="28" alt="Wiza" /> | **Wiza** (`wiza.co/app`) |
+| Platform | Target URL |
+| :--- | :--- |
+| **Apollo.io** | `app.apollo.io` |
+| **Seamless.ai** | `login.seamless.ai/search/contacts` |
+| **Wiza** | `wiza.co/app` |
 
-> **Note:** This extension is intended for personal use only. Please respect each platform's terms of service when using this tool.
-
----
+> **Note:** Intended for personal workflow automation. Please respect each platform's terms of service.
 
 ## Features
 
-- **Multi-Platform Support:** Scrape prospect and company data from **Apollo**, **Seamless**, and **Wiza**.
+- **Multi-Platform Extraction:** Scrapes prospect and company records directly from Apollo.io, Seamless.ai, and Wiza into a unified extension UI.
 - **Apollo Smart Scraping:**
-  - Configurable maximum page limits (e.g., 3 pages for free/non-working accounts, up to 100 pages for paid/working accounts).
-  - **Automatic Company Exclusion:** Enabled by default—automatically excludes a company after a configured number of leads (150 by default) and resumes with the next results.
-- **Wiza Automation & Scraping:**
-  - **Configurable Load Size:** Choose between **Load 25 More**, **Load 50 More**, **Load 75 More**, or **Load 100 More** (100 is the default; your selection is remembered).
-  - **Continuous Loading:** Automatically advances through Wiza's Load More control until no more rows are available.
-  - **Clean LinkedIn URLs:** Keeps Wiza lead LinkedIn URLs strictly in the LinkedIn URL column without substituting X/Twitter or other social links.
-  - **Wiza Location Filter Automation (Misc Tab):** Paste a list of locations (one per line or comma-separated) in the **Misc** tab to automatically search and select them in Wiza's Location filter with built-in retry handling.
-- **Table Customization:** Rename and remove columns in the results table—your column preferences are saved automatically.
+  - Configurable maximum page limits (e.g., `3` pages for free accounts, up to `100` pages for paid accounts).
+  - Automatic company exclusion after a configurable lead threshold (default: `150` leads) with automatic resumption.
+- **Wiza Automation & Batch Processing:**
+  - Configurable load sizes (`25`, `50`, `75`, or `100` rows per batch; persisted across sessions).
+  - Continuous "Load More" pagination until all matching prospects are collected.
+  - Bulk company list batching (up to `1,000` companies per batch) and bulk location filter automation with retry handling in the **Misc** tab.
+  - Strict LinkedIn URL normalization to prevent mixing other social links into the LinkedIn column.
+- **Data Table & Export:**
+  - Real-time results preview with custom column renaming, column removal, CSV export, and dark/light theme support.
+  - Persists column preferences and scraper settings via `chrome.storage`.
 
----
+## Tech Stack
 
-## Installation
+- **Platform:** Chrome Extensions API (Manifest V3 — Service Worker, Content Scripts, `chrome.storage`, `chrome.tabs`)
+- **Frontend & Logic:** Vanilla JavaScript (ES Modules), HTML5, CSS3
+- **Testing:** Node.js built-in `assert` & `vm` test scripts (`tests/`)
 
-### 1. Get the Extension Files
-Clone the repository using Git:
+## Setup Instructions
+
+### 1. Clone the Repository
+
 ```bash
 git clone https://github.com/kunokun12/lead-scraper-extension.git
 ```
-*(Or download the repository ZIP and extract it to a folder on your computer.)*
 
-### 2. Load into Chrome
+### 2. Load Unpacked in Chrome
+
 1. Open Chrome and navigate to `chrome://extensions/`.
-2. Enable **Developer mode** using the toggle in the top-right corner.
-3. Click **Load unpacked** and select the `lead-scraper-extension` directory.
-4. Pin or open the extension from your Chrome toolbar.
+2. Enable **Developer mode** in the top-right corner.
+3. Click **Load unpacked** and select the `lead-scraper-extension` folder.
+4. Pin the extension to your toolbar and click its icon while on Apollo.io, Seamless.ai, or Wiza to open the scraper window.
 
----
+### 3. Quick Usage
 
-## Usage
-
-### Apollo Setup
-- Make sure the **company exclude filter** is visible in Apollo before clicking **Start Scraping**.
-- Configure your Apollo search settings as shown below so all required columns load consistently:
+- **Apollo.io:** Ensure the company exclude filter is visible before clicking **Start Scraping**. Configure your search fields so all expected columns render consistently:
 
 ![Apollo Search Settings](Search%20Field.png)
 
-| Account Type | Recommended Max Pages |
-| :--- | :--- |
-| Free / Non-working account | `3` |
-| Paid / Working account | Up to `100` |
+- **Wiza:** Open `wiza.co/app`, optionally paste bulk locations in the **Misc** tab, pick your preferred **Wiza Load Size**, and click **Start Scraping**.
+- **Export:** Rename or hide columns directly in the table view, then click **Save CSV** to export your leads.
 
-### Wiza Setup
-1. Open `wiza.co/app` or a Wiza prospect page.
-2. *(Optional)* Use the **Misc** tab in the extension popup to bulk-input **Wiza Locations** (separated by new lines or commas) before scraping.
-3. Select your preferred **Wiza Load Size** (`25`, `50`, `75`, or `100` — default `100`).
-4. Click **Start Scraping** to collect rows until all available results are loaded.
+### 4. Run Tests (Optional)
 
-### Customizing Output
-- Rename or remove columns directly in the extension's table view.
-- All column preferences and Wiza load size selections persist across sessions.
+```bash
+node tests/wiza-helpers.test.js
+node tests/wiza-batch-flow.test.js
+node tests/wiza-location-flow.test.js
+node tests/wiza-popup-flow.test.js
+node tests/wiza-dom-fixture.test.js
+```
