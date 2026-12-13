@@ -1,4 +1,4 @@
-# Apollo Scraper Extension
+# Lead Scraper Extension
 
 A lightweight Chrome extension for scraping lead and company data from **Apollo.io**, **Seamless.ai**, and **Wiza** directly from your browser.
 
@@ -26,14 +26,14 @@ A lightweight Chrome extension for scraping lead and company data from **Apollo.
 ### 1. Get the Extension Files
 Clone the repository using Git:
 ```bash
-git clone https://github.com/kunokun12/apollo-scraper.git
+git clone https://github.com/kunokun12/lead-scraper-extension.git
 ```
 *(Or download the repository ZIP and extract it to a folder on your computer.)*
 
 ### 2. Load into Chrome
 1. Open Chrome and navigate to `chrome://extensions/`.
 2. Enable **Developer mode** using the toggle in the top-right corner.
-3. Click **Load unpacked** and select the `apollo-scraper` directory.
+3. Click **Load unpacked** and select the `lead-scraper-extension` directory.
 4. Pin or open the extension from your Chrome toolbar.
 
 ---
